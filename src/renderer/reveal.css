@@ -1,0 +1,14 @@
+@media (prefers-reduced-motion: no-preference) {
+  .mark-fade { animation: mark-appear 220ms ease-out backwards }
+  .ink-path {
+    animation: ink-travel var(--ink-time) cubic-bezier(.37,.05,.23,1) var(--ink-delay) backwards;
+  }
+  /* Drop the stencil at the last frame so soft glow and dry edges stay intact. */
+  .ink-art { animation: ink-finish var(--ink-time) steps(1, end) var(--ink-delay) forwards }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ink-art { mask: none }
+}
+@keyframes mark-appear { from { opacity: 0 } to { opacity: 1 } }
+@keyframes ink-travel { from { stroke-dashoffset: 100 } to { stroke-dashoffset: 0 } }
+@keyframes ink-finish { to { mask-image: none } }

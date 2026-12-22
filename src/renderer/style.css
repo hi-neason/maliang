@@ -1,0 +1,195 @@
+:root {
+  --ink: #192729;
+  --soft: #65706e;
+  --paper: #fffefa;
+  --line: #dcdfd9;
+  --verm: #ec4d28;
+  color: var(--ink);
+  font: 14px/1.5 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  user-select: none;
+}
+* { box-sizing: border-box }
+body { overflow: hidden }
+main { padding: 9px 10px 13px; height: 100vh }
+.card {
+  height: 100%; background: var(--paper); border: 1px solid #2535332e;
+  border-radius: 20px; box-shadow: 0 4px 11px #0c29242b, 0 1px 3px #18261c12;
+}
+.drag { -webkit-app-region: drag }
+button, input, select { -webkit-app-region: no-drag; font: inherit; color: inherit; border: 0; background: none; padding: 0 }
+button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; cursor: pointer; border-radius: 9px; transition: background .15s }
+button:hover { background: #eaece6 }
+button:active { transform: translateY(1px) }
+button:disabled { opacity: .5; cursor: default }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #d5492d; outline-offset: 2px }
+svg { flex-shrink: 0 }
+.row, header, footer, .notice, .toolbar { display: flex; align-items: center }
+.end { margin-left: auto }
+.logo { display: block; width: 34px; height: 34px }
+.icon { width: 30px; height: 30px; color: var(--soft) }
+.settings { padding: 19px 25px 23px; display: flex; flex-direction: column; overflow: auto }
+header { gap: 8px; margin: -3px -7px 0 -3px }
+header b { font-size: 16px; letter-spacing: .06em }
+.language {
+  -webkit-app-region: no-drag; flex-wrap: nowrap; gap: 5px; margin-top: 0;
+  padding: 4px 7px; border: 1px solid var(--line); border-radius: 7px; color: var(--soft);
+}
+.language select { cursor: pointer; color: var(--ink); font-size: 13px; font-weight: 500 }
+h1, legend { font-size: 14px; font-weight: 600; padding: 0 }
+h1 { margin: 0 0 4px }
+.settings-switch {
+  display: flex; flex: none; margin: 16px 0; padding: 3px;
+  background: #eeeee9; border-radius: 10px;
+}
+.settings-switch button { flex: 1; font-size: 13px; height: 29px; color: var(--soft); border-radius: 7px }
+.settings-switch button[aria-pressed=true] {
+  color: var(--ink); font-weight: 600; background: white; box-shadow: 0 1px 4px #1e2d331c;
+}
+.settings section { flex: none }
+.settings .appearance { margin: 0 }
+.swatches { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; margin-top: 9px }
+.swatches label {
+  margin: 0; position: relative; flex-direction: column; justify-content: center; gap: 3px;
+  height: 58px; color: var(--soft); font-weight: 450; background: white; font-size: 12px;
+  border: 1px solid var(--line); border-radius: 11px; cursor: pointer;
+}
+.swatches label:hover { background: #faf7f0 }
+.swatches label:has(:checked) { background: #fff3ed; color: #a63718; border-color: var(--verm); font-weight: 600 }
+.swatches label[data-pen=neon] { background: #182d3a; color: #e4faff }
+.swatches label[data-pen=neon]:has(:checked) { box-shadow: inset 0 0 0 1px var(--verm) }
+.swatches label:has(:focus-visible) { outline: 2px solid var(--ink); outline-offset: 2px }
+.swatches input { position: absolute; inset: 0; margin: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer }
+.pen-options { display: flex; gap: 12px; margin: 14px 0 }
+.pen-options label, .preview-tools label { flex-wrap: nowrap; margin: 0; gap: 8px; font-size: 13px }
+.pen-options label { flex: 1 }
+.pen-options select, .preview-tools select {
+  height: 31px; padding: 0 8px; border: 1px solid var(--line); border-radius: 7px;
+  background: white; cursor: pointer; font-size: 13px; font-weight: 450;
+}
+.pen-options select { flex: 1; min-width: 0 }
+.preview { padding-top: 12px; border-top: 1px solid var(--line) }
+.preview-tools { display: flex; align-items: center; margin-bottom: 8px }
+.preview-tools select { font-size: 12px; height: 27px }
+.demo {
+  display: block; width: 100%; border-radius: 10px; color: #23373a;
+  background: radial-gradient(#506b6d22 .75px, transparent .9px) 0 0 / 12px 12px, #f1f3ef;
+}
+.demo.night {
+  color: #ecf7f5;
+  background: radial-gradient(#afcaca26 .75px, transparent .9px) 0 0 / 12px 12px, #15252e;
+}
+.preview p { margin: 7px 0 0; font-size: 12px }
+.preview .mask-hint { color: #a03417 }
+.settings .model-fields { margin-top: 12px }
+.settings .notice { margin: 20px 0 12px; padding: 12px; border-radius: 9px; background: #f1f3ef; align-items: flex-start }
+.settings footer { padding-top: 12px }
+p { margin: 0; color: var(--soft); font-size: 13px }
+fieldset { padding: 0; border: 0; margin: 4px 0 0; min-width: 0 }
+label { display: flex; flex-wrap: wrap; align-items: center; font-size: 13px; margin: 11px 0 0; font-weight: 550 }
+small, .link { color: var(--soft); font-size: 12px; font-weight: 400 }
+.link { color: #a03417; text-decoration: underline; white-space: nowrap }
+.model-fields input { width: 100%; background: white; border-radius: 10px; border: 1px solid var(--line); padding: 0 12px; height: 40px; margin-top: 6px; font-size: 14px; font-weight: 400 }
+.model-fields input:focus { outline: 2px solid #ff684022; border-color: #de704c; outline-offset: 0 }
+input::placeholder { color: #858c89 }
+.secret { position: relative }
+.secret input { padding-right: 40px }
+.secret .icon { position: absolute; right: 5px; top: 11px }
+.notice { gap: 6px; margin: 10px 0; font-size: 12px; color: var(--soft); min-height: 34px }
+.good { color: #11765e }
+.error { color: #b4371a }
+footer { gap: 12px; margin-top: auto }
+footer button { border: 1px solid var(--line); height: 41px; padding: 0 20px; font-weight: 500 }
+.primary { flex: 1; color: white; background: var(--ink); border: none }
+.primary:hover { background: #364744 }
+
+.compact { padding: var(--overhang) var(--overhang) 0 0 }
+.prompt {
+  position: relative; isolation: isolate; overflow: visible; border: 0; border-radius: 4px;
+  color: #f5fcff; background: linear-gradient(175deg, #31475bb0, #101d32c4 58%, #182c40b8);
+  backdrop-filter: blur(22px) saturate(155%);
+  box-shadow: inset 0 1px 1px #ffffff45, inset 0 -1px 2px #080e2438;
+}
+.prompt::before, .prompt::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none; border-radius: inherit;
+}
+.prompt::before {
+  z-index: -1;
+  background:
+    radial-gradient(ellipse 22% 150% at 23% 115%, #61edff38, transparent),
+    radial-gradient(ellipse 15% 115% at 58% -15%, #ab9aff40, transparent),
+    linear-gradient(112deg, transparent 36%, #d3faff15 43%, transparent 51%);
+  background-size: 185% 100%;
+  animation: glass-flow 9s ease-in-out infinite alternate;
+}
+.prompt::after {
+  padding: 1px;
+  background: linear-gradient(112deg, #f1ffff9c, #71d6fb54 20%, #a2faffed 32%, #ffffff3d 44%, #d1bcffba 68%, #77edffdd 88%, #edfaff78);
+  background-size: 215% 100%;
+  mask: linear-gradient(black,black) content-box, linear-gradient(black,black);
+  mask-composite: exclude;
+  animation: glass-flow 6s ease-in-out infinite alternate-reverse;
+}
+@keyframes glass-flow { from { background-position: 0 50% } to { background-position: 100% 50% } }
+.prompt .row { height: 30px; padding-right: 10px; position: relative }
+.prompt-close {
+  position: absolute; z-index: 1; top: calc(-1 * var(--overhang)); right: calc(-1 * var(--overhang));
+  width: calc(2 * var(--overhang)); height: calc(2 * var(--overhang)); border-radius: 50%; color: #e5e7eaa8;
+}
+.prompt-close svg { filter: drop-shadow(0 1px 1px #06111e40) }
+.prompt-close circle { fill: #30343b70 }
+.prompt-close:hover { background: transparent; color: #f2f3f5df }
+.prompt .prompt-close:focus-visible { outline-offset: -2px }
+.prompt-grip {
+  display: grid; place-items: center; flex: 0 0 27px; height: 100%;
+  color: #d8f4ffda; cursor: grab;
+}
+.prompt-grip svg { pointer-events: none }
+.prompt-settings { width: 21px; height: 21px; border-radius: 6px }
+.prompt-settings:hover { background: transparent; box-shadow: 0 0 0 1px #d7faff91 }
+.prompt .logo { width: 20px; height: 20px }
+.prompt .row input {
+  flex: 1; min-width: 0; height: 100%; margin: 0 8px;
+  font-size: 14px; outline: none; caret-color: #96f9ff; text-shadow: 0 1px 2px #05142250;
+}
+.prompt input::placeholder { color: #e4f4ffda }
+.prompt input::selection { background: #4a8eb0 }
+.current {
+  position: absolute; right: 10px; width: 116px; height: 28px; pointer-events: none;
+  mask-image: linear-gradient(90deg, transparent, black 55%, #0009);
+}
+.current path {
+  stroke: #9ef9ff; stroke-width: 1; opacity: .75;
+  animation: ripple 4.5s ease-in-out infinite alternate;
+}
+.current path:nth-child(2) { stroke: #d3c1ff; animation-delay: -3s }
+.current path:nth-child(3) { stroke: #8fcbff; animation-delay: -1.5s; opacity: .5 }
+@keyframes ripple { from { transform: translate(0, -2px) } to { transform: translate(-17px, 2px) } }
+.send { flex: 0 0 22px; height: 22px; border-radius: 50%; color: #0d3041; background: #aef6ff }
+.send:hover { background: #ebffff }
+.prompt .row:has(.mark-actions) .current { right: 94px; width: 76px }
+.mark-actions {
+  display: flex; align-items: center; gap: 1px; padding-left: 4px; margin-left: 6px;
+  border-left: 1px solid #d7faff40; height: 16px;
+}
+.mark-actions button { width: 23px; height: 23px; border-radius: 4px; color: #e4f7ff }
+.mark-actions button:disabled { opacity: .35 }
+.mark-actions button:enabled:hover { background: #d7faff24 }
+.mark-actions .clear:enabled:hover { color: #ffd8cb; background: #ff90662e }
+.prompt button:focus-visible { outline-color: #b4faff; outline-offset: 1px }
+.warning { height: 44px; padding: 0 12px 6px; display: flex; align-items: center; font-size: 12px; gap: 8px; color: #ffdfce }
+.warning .link { color: white }
+.warning .link:hover { background: #ffffff1c }
+@media (prefers-reduced-motion: reduce) {
+  .prompt::before, .prompt::after, .current path { animation: none }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .prompt { background: #1c2b3e }
+}
+.toolbar { border-radius: 15px; padding: 0 9px; gap: 7px; font-size: 13px; font-weight: 500 }
+.grip { color: #959c99 }
+.toolbar .logo { width: 24px; height: 24px }
+.toolbar button:not(.icon) { padding: 6px 9px; font-size: 13px; gap: 4px }
+.toolbar .clear { background: #ffede6; color: #b43915 }
+.toolbar .clear:hover { background: #ffdccd }
+.spin { animation: turn 1s linear infinite; color: var(--verm) }
+@keyframes turn { to { transform: rotate(360deg) } }

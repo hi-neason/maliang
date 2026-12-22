@@ -1,0 +1,34 @@
+{
+  "name": "maliang",
+  "productName": "Maliang",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI-powered desktop annotations for macOS and Windows",
+  "license": "MIT",
+  "author": "hi-neason",
+  "main": "out/main/index.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "electron-vite dev --watch",
+    "start": "npm run dev",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "build": "npm run typecheck && electron-vite build",
+    "test:desktop": "npm run build && electron tests/smoke.cjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "electron": "45.8.2",
+    "electron-vite": "^6.0.0",
+    "lucide-react": "^0.577.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "tsx": "^4.20.0",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.0"
+  }
+}

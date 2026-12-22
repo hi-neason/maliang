@@ -1,0 +1,202 @@
+// Run with Electron. Only render our own windows and a synthetic screen.
+// No real provider, keychain access, desktop capture, or saved user settings.
+const { app, BrowserWindow, desktopCapturer, nativeImage, safeStorage, systemPreferences, screen, Tray } = require('electron')
+const { mkdtempSync, readFileSync, writeFileSync } = require('node:fs')
+const { join } = require('node:path')
+const { tmpdir } = require('node:os')
+const { setTimeout: wait } = require('node:timers/promises')
+const assert = require('node:assert/strict')
+const http = require('node:http')
+const path = mkdtempSync(join(tmpdir(), 'maliang-smoke-'))
+app.setPath('userData', path)
+app.getAppPath = () => join(__dirname, '..')
+safeStorage.encryptStringAsync = async key => {
+  assert.equal(key, 'test-token')
+  return Buffer.from('mock-encrypted')
+}
+let captures = 0
+let panel, layer, tray
+const setTooltip = Tray.prototype.setToolTip
+Tray.prototype.setToolTip = function (text) {
+  tray = this
+  return setTooltip.call(this, text)
+}
+let permission = 'granted'
+let gates = []
+systemPreferences.getMediaAccessStatus = () => permission
+desktopCapturer.getSources = async () => {
+  assert(!panel.isVisible() && !layer.isVisible(), 'capture must exclude our windows')
+  ++captures
+  return screen.getAllDisplays().map(({ id, bounds: { width, height } }) => ({
+    display_id: String(id),
+    thumbnail: nativeImage.createFromBitmap(Buffer.alloc(width * height * 4, 255), { width, height })
+  }))
+}
+const mark = { type: 'underline', x1: 100, y1: 300, x2: 500, y2: 325, color: 'red' }
+const server = http.createServer(async (req, res) => {
+  assert.equal(req.headers.authorization, 'Bearer test-token')
+  assert.equal(req.url, '/v1/chat/completions')
+  let raw = ''
+  for await (const chunk of req) raw += chunk
+  const [text, image] = JSON.parse(raw).messages[1].content
+  const probe = image.image_url.url.startsWith('data:image/png')
+  if (!probe) assert(image.image_url.url.startsWith('data:image/jpeg'))
+  if (text.text === 'Slow request') await new Promise(resolve => gates.push(resolve))
+  const content = probe ? 'GREEN' : JSON.stringify({ marks: [mark] })
+  res.end(JSON.stringify({ choices: [{ message: { content } }] }))
+})
+const run = code => panel.webContents.executeJavaScript(code)
+async function until(test, msg) {
+  for (let i = 0; i < 150; i++) { if (await test()) return; await wait(70) }
+  throw Error(msg)
+}
+const visible = s => until(() => run('!!document.querySelector(' + JSON.stringify(s) + ')'), s)
+const click = s => run('document.querySelector(' + JSON.stringify(s) + ').click()')
+const fill = (selector, value) => run('(' + function(sel, val) {
+  const el = document.querySelector(sel)
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, val)
+  el.dispatchEvent(new Event('input', {bubbles:true}))
+} + ')(' + JSON.stringify(selector) + ',' + JSON.stringify(value) + ')')
+async function shot(name) {
+  await wait(240)
+  const png = await panel.webContents.capturePage()
+  writeFileSync(join(path, name + '.png'), png.toPNG())
+  assert(await run('document.querySelector(".card").scrollHeight <= document.querySelector(".card").clientHeight+1'), name + ' overflow')
+}
+async function test() {
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve))
+  require('../out/main/index.js')
+  await app.whenReady()
+  await until(() => {
+    panel = BrowserWindow.getAllWindows().find(w => w.webContents.getURL().endsWith('#panel'))
+    layer = BrowserWindow.getAllWindows().find(w => w.webContents.getURL().endsWith('#overlay'))
+    return panel && layer && panel.isVisible()
+  }, 'windows not ready')
+  await visible('.settings')
+  const selectLanguage = async language => {
+    await run(`document.querySelector('.language select').value = ${JSON.stringify(language)}
+      document.querySelector('.language select').dispatchEvent(new Event('change', { bubbles: true }))`)
+    await visible(`.settings[lang="${language}"]`)
+  }
+  await selectLanguage('zh-CN')
+  await shot('settings-zh')
+  await selectLanguage('en')
+  await shot('settings')
+  await fill('input[type=url]', 'http://127.0.0.1:' + server.address().port + '/v1')
+  await fill('.model-fields label:nth-child(2) input', 'test-vision')
+  await fill('#key', 'test-token')
+  await click('footer button')
+  await visible('.good')
+  assert.equal(captures, 0)
+  await click('button.primary')
+  await visible('.prompt')
+  assert.equal(JSON.parse(readFileSync(join(path, 'model.json'))).model, 'test-vision')
+  assert(!readFileSync(join(path, 'model.json'), 'utf8').includes('test-token'))
+  await shot('prompt')
+  assert.equal(JSON.parse(readFileSync(join(path, 'model.json'))).language, 'en')
+  await click('.prompt button[aria-label="Model and style"]')
+  await visible('.settings')
+  await click('header button')
+  await visible('.prompt')
+  if (process.platform === 'darwin') {
+    const entry = app.dock.getMenu().items.find(item => item.label.includes('Model and style'))
+    assert(entry)
+    entry.click()
+    await visible('.settings')
+    await click('header button')
+    await visible('.prompt')
+  }
+  assert.equal(await run('document.querySelectorAll(".prompt input").length'), 1)
+  assert.equal(await run('document.querySelector(".prompt").innerText.trim()'), '')
+  assert.equal(await run('document.querySelector(".prompt").offsetHeight'), 30)
+  assert(await run(`(() => {
+    const box = document.querySelector('.prompt').getBoundingClientRect()
+    const close = document.querySelector('.prompt-close').getBoundingClientRect()
+    return close.left + close.width / 2 === box.right && close.top + close.height / 2 === box.top
+      && close.top >= 0 && close.right <= innerWidth
+  })()`), 'close target should straddle the top-right corner without clipping')
+  assert.equal(await run('document.querySelectorAll(".prompt-grip circle").length'), 6)
+  assert.equal(await run('getComputedStyle(document.querySelector(".prompt-grip")).webkitAppRegion'), 'drag')
+  for (const sel of ['.prompt input', '.prompt button']) {
+    assert.equal(await run('getComputedStyle(document.querySelector("' + sel + '")).webkitAppRegion'), 'no-drag')
+  }
+  assert(await run('document.querySelector(".prompt").getAnimations({subtree:true}).length > 0 || matchMedia("(prefers-reduced-motion: reduce)").matches'))
+  const settings = () => process.platform === 'darwin' ? tray.emit('click') : run('window.maliang.action("settings")')
+  await settings()
+  await visible('.settings')
+  await click('.settings-switch button:last-child')
+  assert.equal(await run("document.querySelector('#key').value"), '')
+  await click('footer button')
+  await visible('.good')
+  await click('button.primary')
+  await visible('.prompt')
+  await fill('.prompt input', 'Mark the key points')
+  await shot('typing')
+  await click('.send')
+  await visible('.clear')
+  await until(() => layer.webContents.executeJavaScript('document.querySelectorAll("line").length === 2'), 'missing stroke')
+  assert(layer.isVisible())
+  assert(!layer.isFocusable())
+  const target = screen.getDisplayMatching(panel.getBounds())
+  assert.deepEqual(layer.getBounds(), target.bounds)
+  await shot('editing')
+  await click('.mark-actions button:first-child')
+  await until(() => !layer.isVisible(), 'undo')
+  await visible('.mark-actions button:nth-child(2):enabled')
+  await click('.mark-actions button:nth-child(2)')
+  await until(() => layer.isVisible(), 'redo')
+  await visible('.mark-actions button:nth-child(2):disabled')
+  assert.equal(captures, 1)
+  const line = await layer.webContents.executeJavaScript('document.querySelector("line").getBoundingClientRect().toJSON()')
+  assert(Math.abs(line.y - target.bounds.height * 0.325) < 1)
+  assert(Math.abs(line.x - target.bounds.width * 0.1) < 1)
+  await settings()
+  await visible('.settings')
+  assert(await run('document.querySelector("[value=standard]").checked'))
+  assert.equal(await run('document.querySelectorAll(".swatches input").length'), 8)
+  assert.equal(await run('document.querySelectorAll(".preview-tools option").length'), 11)
+  await run(`document.querySelector('.preview-tools select').value = 'mosaic'
+    document.querySelector('.preview-tools select').dispatchEvent(new Event('change', { bubbles: true }))`)
+  await visible('.demo pattern')
+  assert.equal(captures, 1)
+  await click('input[value=marker]')
+  await click('button.primary')
+  await visible('.clear')
+  assert.equal(JSON.parse(readFileSync(join(path, 'model.json'))).style, 'marker')
+  await until(() => layer.webContents.executeJavaScript('document.querySelector("svg").dataset.style === "marker"'), 'live style')
+  await settings()
+  await visible('.settings')
+  assert(await run('document.querySelector("[value=marker]").checked'))
+  await click('input[value=sketch]')
+  await click('header button')
+  await visible('.clear')
+  assert.equal(JSON.parse(readFileSync(join(path, 'model.json'))).style, 'marker')
+  const beforeClear = panel.getBounds()
+  await click('.clear')
+  await until(() => !layer.isVisible() && panel.isVisible(), 'clear overlay only')
+  await until(() => run('document.activeElement.matches(".prompt input") && !document.querySelector(".mark-actions")'), 'ready for next instruction')
+  assert.deepEqual(panel.getBounds(), beforeClear)
+  await fill('.prompt input','Slow request')
+  await click('.send')
+  await until(() => gates.length, 'waiting for delayed response')
+  await click('.toolbar button')
+  gates.shift()()
+  await visible('.prompt')
+  await wait(300)
+  assert(!layer.isVisible())
+  assert.equal(captures, 2)
+  if (process.platform === 'darwin') {
+    permission = 'denied'
+    await fill('.prompt input', 'Check permissions')
+    await click('.send')
+    await visible('.warning button')
+    await shot('warning')
+    assert.equal(captures, 2)
+  }
+  console.log('PASS settings, connection, capture, overlay, clear, cancellation, permission. UI previews:',path)
+}
+test().then(() => app.exit(0)).catch(async err => {
+  console.error(err, path)
+  if (panel) console.error(await run('document.body.innerText').catch(()=>''),panel.getBounds(),layer?.getBounds())
+  app.exit(1)
+})

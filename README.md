@@ -1,1 +1,113 @@
-# maliang
+<p align="center"><img src="resources/icon.png" width="84" alt=""></p>
+<h1 align="center">Maliang · 马良</h1>
+<p align="center"><strong>Describe what to mark. See it drawn on your desktop.</strong></p>
+<p align="center">English · <a href="README.zh-CN.md">简体中文</a> · <a href="#quick-start">Quick start</a> · <a href="#privacy-and-masking">Privacy</a> · <a href="LICENSE">MIT</a></p>
+
+Maliang is an open-source desktop annotation tool. Type a request in the floating prompt and a vision model finds the targets on your screen. Maliang draws on a transparent layer that lets clicks pass through to the app underneath. You can keep working, revise a single mark, or clear everything without changing the original document.
+
+![Illustration of a release checklist with a highlighted blocker, a circled deadline and an arrow pointing to Review](docs/annotation-example.svg)
+
+*Illustration using sample data.* Try a follow-up like **“Move the arrow to the blocked item and leave the date circled.”**
+
+> [!IMPORTANT]
+> Each request sends a frame of the **entire selected display** to your configured model. The first image is unmasked, even if you ask for a mosaic. Use a trusted endpoint and [review the privacy limits](#privacy-and-masking) before sharing your screen.
+
+## Quick start
+
+Maliang currently runs from source. Development is focused on macOS. Windows support is experimental and has not been verified on a Windows machine.
+
+Install [Node.js](https://nodejs.org/) 22.12 or newer and Git. If you use nvm, run `nvm install` inside the repository to use the version in [`.nvmrc`](.nvmrc).
+
+```sh
+git clone https://github.com/hi-neason/maliang.git
+cd maliang
+npm ci
+npm run dev
+```
+
+On macOS, you can also double-click [`dev.command`](dev.command) in Finder after cloning. It installs missing dependencies on first use. The first launch prepares a local Electron runtime with the Maliang icon under `node_modules/.cache/maliang`. Later launches reuse it.
+
+### Connect a vision model
+
+Open **Settings → Vision model**. Choose a model that accepts images and can locate objects in them. Maliang uses the OpenAI Chat Completions format and requires no separate OCR service.
+
+| Field | What to enter |
+| --- | --- |
+| API endpoint | A base URL such as `https://api.openai.com/v1` or a full URL ending in `/chat/completions`. Remote endpoints require HTTPS. A local server can use HTTP, for example `http://127.0.0.1:8080/v1`. |
+| Model ID | The exact vision model ID provided by your server. |
+| API key | Your provider's key. Leave it blank if your server does not require authentication. |
+
+1. Click **Test connection**. This sends a built-in color sample, keeping your desktop private. It checks image recognition, not coordinate accuracy.
+2. Click **Save and start**. On macOS, allow Maliang under **System Settings → Privacy & Security → Screen & System Audio Recording**, then quit and reopen the app. No microphone or Accessibility permission is required.
+3. Open a page with sample content. Press **⌘ ⇧ M** on macOS or **Ctrl Shift M** on Windows, type “Underline the page title in red” and press Return or Enter.
+
+Click the brush beside the prompt to reopen Settings. On macOS, you can also use **⌘ ,**, the menu bar brush, or **Dock → Maliang → Model and style**. The language selector previews English and Simplified Chinese. Save to keep your choice. The initial language follows the system, falling back to English. Instructions work in either language.
+
+## Annotate and revise
+
+Open the prompt on the display you want to annotate, or drag it by the six dots before your first request. Try these instructions in sequence on a checklist like the one above.
+
+| Goal | Instruction |
+| --- | --- |
+| Find a target | “Highlight the blocked task in yellow and circle its deadline in red.” |
+| Add a mark | “Also point a blue arrow at Review.” |
+| Edit one mark | “Make just the arrow a bold green marker stroke and add the note ‘Start here’.” |
+| Remove one mark | “Remove the circle around the date.” |
+
+| Action | macOS | Windows |
+| --- | --- | --- |
+| Show or collapse the prompt | ⌘ ⇧ M | Ctrl Shift M |
+| Send | Return | Enter |
+| Collapse the prompt | Esc or × | Esc or × |
+| Clear all marks and stop a pending request | ⌘ ⇧ K | Ctrl Shift K |
+
+- **Continue editing** with the pen on the compact toolbar. Collapsing the prompt keeps your marks visible.
+- **Undo and redo** up to 10 steps with the curved arrows. A successful new change clears the redo history.
+- **Cancel** stops the current request and keeps your draft and existing marks. **Clear** removes all marks and history and returns focus to the prompt.
+
+### Tools and styles
+
+Combine **underlines, rectangles, circles, highlights, arrows and text notes** in a single request. Four more tools help with walkthroughs and presentations.
+
+| Tool | Try saying |
+| --- | --- |
+| Spotlight | “Keep the total and the Pay button bright. Dim everything else.” |
+| Step numbers | “Number the email field, password field and Sign in button in that order.” |
+| Smart mosaic | “Cover the avatars in this sample contact list with a mosaic.” |
+| Solid redaction | “Black out the sample phone numbers and leave the names visible.” |
+
+In **Settings → Appearance**, preview all ten tools against light and dark backgrounds. The preview uses local sample data. Changing the defaults redraws existing marks without a model request. You can override them per mark, for example “Use a neon arrow, a dashed box and a hand-drawn circle.”
+
+| Setting | Choices | Default |
+| --- | --- | --- |
+| Pen | Standard, Sketch, Marker, Brush, Chalk, Neon, Minimal, Dashed | Standard |
+| Weight | Fine, Regular, Bold | Regular |
+| Animation | Static, Fade, Draw | Draw |
+
+Request red, orange, green, blue, purple, yellow, cyan, pink, white or black. Animations respect the system's reduced motion preference. Privacy covers appear immediately.
+
+## Privacy and masking
+
+- **What leaves your device.** Each annotation request sends a JPEG of the target display, your instruction and the current marks, including coordinates and note text. Maliang does not continuously record or save screenshots. Your provider's retention policy applies.
+- **What the model can see.** It needs the original image to find new targets. On later requests, Maliang overwrites pixels within existing mosaic and solid masks before encoding the JPEG. Newly visible or missed content can still reach the provider.
+- **What viewers can see.** A mosaic uses opaque generated blocks independent of the source pixels. Solid redaction uses black. Both cover only the desktop overlay. Sharing the underlying application window directly can expose the original content.
+- **What stays local.** Settings live in `model.json` under Electron's `userData` directory. Electron `safeStorage` encrypts the API key. Changing the endpoint requires entering the key again.
+
+**Check the result before presenting.** Marks stay at fixed coordinates on one display. Clear and reapply them after scrolling, moving a window or switching pages. The model can miss sensitive content or misplace a mark, especially around small text and dense tables. Protected windows may be unavailable. The current limit is 32 marks.
+
+## Development
+
+Maliang uses Electron, React, TypeScript and SVG. [Capture](src/main/capture.ts) prepares a single frame, the [vision client](src/main/vision.ts) validates model output, and the [overlay](src/renderer/Overlay.tsx) projects coordinates from a 0–1000 range to the display. Follow-up requests update only the affected marks. Translations live in [src/locales](src/locales).
+
+`npm run dev` restarts the app after changes to `src/` or `resources/`. A restart discards marks, history and unsent text. Saved settings persist. Press Ctrl+C to stop the development process.
+
+| Command | Purpose |
+| --- | --- |
+| `npm run typecheck` | Check TypeScript types. |
+| `npm test` | Run geometry, pen rendering and model protocol tests. |
+| `npm run test:desktop` | Run the Electron smoke test with a simulated screen, temporary configuration and local model stub. Quit the development instance first. |
+| `npm run build` | Type-check and compile to `out/`. This does not produce an installer. |
+
+## License
+
+[MIT](LICENSE) © 2026 hi-neason

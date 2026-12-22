@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "target":"ES2022",
+    "module":"ESNext",
+    "moduleResolution":"Bundler",
+    "resolveJsonModule":true,
+    "jsx":"react-jsx",
+    "strict":true,
+    "skipLibCheck":true,
+    "noEmit":true,
+    "noUnusedLocals":true,
+    "noUnusedParameters":true,
+    "types":["node","electron","vite/client"]
+  },
+  "include":["src","tests","electron.vite.config.ts"]
+}

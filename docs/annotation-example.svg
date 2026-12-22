@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="960" height="360" role="img" aria-labelledby="title desc">
+  <title id="title">Maliang annotation example</title>
+  <desc id="desc">A launch checklist with a yellow highlight over the blocker, a hand-drawn circle around its due date and an arrow pointing to Review.</desc>
+  <defs>
+    <linearGradient id="desk" x2="1" y2="1">
+      <stop stop-color="#d4e6df"/><stop offset="1" stop-color="#ecede3"/>
+    </linearGradient>
+    <linearGradient id="glass" x2=".8" y2="1">
+      <stop stop-color="#354f62"/><stop offset="1" stop-color="#16243a"/>
+    </linearGradient>
+    <pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="1" fill="#617b73" opacity=".2"/>
+    </pattern>
+  </defs>
+  <rect width="960" height="360" rx="18" fill="url(#desk)"/>
+  <rect width="960" height="360" rx="18" fill="url(#grid)"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <rect x="76" y="39" width="808" height="218" rx="15" fill="#355049" opacity=".09"/>
+    <rect x="76" y="34" width="808" height="218" rx="15" fill="#fffefa" stroke="#bccfc7"/>
+    <text x="111" y="81" fill="#17302d" font-weight="700" font-size="26">Launch checklist</text>
+    <rect x="742" y="53" width="107" height="40" rx="9" fill="#192e2e"/>
+    <text x="795" y="79" fill="white" font-size="17" font-weight="600" text-anchor="middle">Review</text>
+    <path d="M111 110H849 M111 174H849" stroke="#e6e9e3"/>
+    <g font-size="18" fill="#293f3f">
+      <text x="112" y="149">Confirm release date</text>
+      <text x="112" y="214">Resolve payment issue</text>
+      <text x="507" y="149">May 24</text>
+      <text x="507" y="214">May 28</text>
+    </g>
+    <g font-size="15" font-weight="600" text-anchor="middle">
+      <rect x="741" y="126" width="108" height="32" rx="16" fill="#e6f4ec"/>
+      <text x="795" y="147" fill="#226951">Done</text>
+      <rect x="741" y="191" width="108" height="32" rx="16" fill="#ffebe4"/>
+      <text x="795" y="212" fill="#a1371e">Blocked</text>
+    </g>
+    <path d="M104 219 L110 195 Q198 197 310 194 L305 220 Q186 219 104 219" fill="#ffd21c" opacity=".48"/>
+    <g fill="none" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M557 185 C503 178 466 207 502 224 C537 240 591 224 585 202 C582 189 557 181 531 186" stroke="#ef493c" stroke-width="3.8"/>
+      <path d="M546 182 C492 180 470 210 506 226 C536 237 594 223 588 203" stroke="#ef493c" stroke-width="1.5"/>
+      <path d="M596 75 L728 73 M708 62 L728 73 L708 84" stroke="#1469ee" stroke-width="4"/>
+    </g>
+    <rect x="152" y="287" width="656" height="42" rx="6" fill="#172731" opacity=".14"/>
+    <rect x="152" y="283" width="656" height="42" rx="6" fill="url(#glass)" stroke="#a4e4e8" stroke-width="1.5"/>
+    <path d="M168 297v14 M175 297v14" stroke="#cee4e7" stroke-width="3.5" stroke-linecap="round" stroke-dasharray=".01 7"/>
+    <g transform="translate(189 291) scale(.54)">
+      <rect x="1" y="1" width="46" height="46" rx="13" fill="#192729"/>
+      <path fill="#fffaf0" d="M18 25 33 8c4-3 7 0 5 4L24 30zM16.5 26.6l6 5C19 39 10 37 6 34c8-.5 4-7 10.5-7.4Z"/>
+      <path fill="#ff6745" d="M22 38c5-6 13-7 18-6l-2 5c-5-1-10 0-16 1Z"/>
+    </g>
+    <text x="228" y="310" fill="#f8fbff" font-size="17">Highlight the blocker, circle its deadline and point to Review.</text>
+    <circle cx="782" cy="304" r="13" fill="#aff5fc"/>
+    <path d="M782 311V297 M776 303L782 297L788 303" fill="none" stroke="#18394a" stroke-width="2.2" stroke-linecap="round"/>
+  </g>
+</svg>
