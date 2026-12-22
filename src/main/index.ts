@@ -1,10 +1,15 @@
 import {
-  app, BrowserWindow, globalShortcut, ipcMain, Menu, net, screen, shell, Tray, nativeImage,
+  app, BrowserWindow, globalShortcut, ipcMain, Menu, net, screen, shell, Tray, nativeImage, systemPreferences,
   type Display, type IpcMainEvent
 } from 'electron'
+import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { defaultAppearance, isMask, promptOverhang, type Action, type Mark, type Preferences, type PanelState, type View } from '../shared'
+import { choiceIndex, needsInterpretation } from './computer/choices'
+import { getDriver } from './computer/driver'
+import { runComputerTask, TaskError } from './computer/runner'
+import type { Step } from './computer/planner'
+import { defaultAppearance, isMask, promptOverhang, type Action, type AgentCursor, type Mark, type Preferences, type PanelState, type TaskStatus, type TargetPoint, type View } from '../shared'
 import { annotate, testConnection } from './vision'
 import { capture, PermissionError } from './capture'
 import { load, preferences, save, systemLanguage } from './config'
@@ -31,9 +36,10 @@ let quitting = false
 let saving = false
 let initialized = false
 const state: PanelState = {
+  computerAvailable: mac && parseInt(process.getSystemVersion(), 10) >= 14, accessibility: false,
   view: 'settings', busy: false, count: 0, revision: 0, canUndo: false, canRedo: false,
   message: '', shortcut: '', clearShortcut: '', permission: false,
-  config: { baseUrl: 'https://api.openai.com/v1', model: '', ...defaultAppearance, language: 'en', configured: false, hasKey: false }
+  config: { baseUrl: 'https://api.openai.com/v1', model: '', ...defaultAppearance, language: 'en', approvalMode: 'smart', configured: false, hasKey: false }
 }
 
 function publish() {
@@ -43,14 +49,14 @@ function publish() {
   state.canRedo = future.length > 0
   if (config) state.config = {
     baseUrl: config.baseUrl, model: config.model, language: config.language, configured: true, hasKey: !!config.apiKey,
-    style: config.style, weight: config.weight, effect: config.effect
+    style: config.style, weight: config.weight, effect: config.effect, approvalMode: config.approvalMode
   }
   panel.webContents.send('state', state)
 }
 
-function draw(visible = marks, animate: number[] = []) {
+function draw(visible = marks, animate: number[] = [], targets?: TargetPoint[], cursor?: AgentCursor) {
   const { style, weight, effect } = config ?? defaultAppearance
-  overlay.webContents.send('marks', { marks: visible, style, weight, effect, animate })
+  overlay.webContents.send('marks', { marks: visible, style, weight, effect, animate, targets, cursor })
 }
 
 function displayMarks(animate?: number[]) {
@@ -101,20 +107,33 @@ async function loadWindow(win: BrowserWindow, kind: 'panel' | 'overlay') {
 }
 
 const atPointer = () => screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
-function show(view: View, focus = true) {
+function show(view: View, focus = true, points: TargetPoint[] = []) {
   state.view = view
   const area = target.workArea
   const inset = view === 'prompt' ? promptOverhang : 0
   const [width, height] = view === 'settings' ? [480, 636]
+    : view === 'task' ? [490, state.task?.phase === 'confirm' || state.task?.phase === 'choosing' ? 192 : 118]
     : view === 'toolbar' ? [state.config.language === 'en' ? 275 : 245, 70] : [490, state.message ? 74 : 30]
   const w = Math.min(width + inset, area.width)
   const h = Math.min(height + inset, area.height)
   const position = view === 'prompt' && promptPosition
-  const anchor = view === 'settings' ? .45 : view === 'toolbar' ? .97 : .84
+  const anchor = view === 'task' ? ((points[0]?.y ?? 0) > 500 ? .04 : .96) : view === 'settings' ? .45 : view === 'toolbar' ? .97 : .84
   const left = position ? position.x : area.x + Math.round((area.width - width) / 2)
   const top = position ? position.y : area.y + Math.round((area.height - height) * anchor) - inset
-  const x = Math.max(area.x, Math.min(left, area.x + area.width - w))
-  const y = Math.max(area.y, Math.min(top, area.y + area.height - h))
+  let x = Math.max(area.x, Math.min(left, area.x + area.width - w))
+  let y = Math.max(area.y, Math.min(top, area.y + area.height - h))
+  if (points.length > 1) {
+    // Keep the question and number badges from covering one another.
+    const locations = [0.5, 0.03, 0.97].flatMap(u => [0.96, 0.04, 0.5].map(v => ({
+      x: area.x + Math.round((area.width - w) * u), y: area.y + Math.round((area.height - h) * v)
+    })))
+    const free = locations.find(loc => points.every(point => {
+      const px = target.bounds.x + point.x * target.bounds.width / 1000
+      const py = target.bounds.y + point.y * target.bounds.height / 1000
+      return px < loc.x - 64 || px > loc.x + w + 64 || py < loc.y - 64 || py > loc.y + h + 64
+    }))
+    if (free) { x = free.x; y = free.y }
+  }
   // Native vibrancy would also tint the transparent space around the close icon.
   panel.setBounds({ x, y, width: w, height: h })
   publish()
@@ -129,11 +148,16 @@ function cancel() {
   testing = undefined
   state.message = ''
   state.permission = false
+  state.accessibility = false
+  state.completed = false
+  state.task = undefined
 }
 
-function cancelRequest() {
+function cancelRequest(message?: string) {
   if (!pending) return
+  const task = state.view === 'task'
   cancel()
+  if (task) state.message = message ?? messages[state.config.language].computer.stopped
   displayMarks()
   show('prompt')
 }
@@ -194,27 +218,40 @@ function moveInHistory(action: 'undo' | 'redo') {
   destination.push(marks)
   promptPosition = panel.getBounds()
   marks = snapshot
-  state.message = ''
-  state.permission = false
+  cancel()
   displayMarks()
   show('prompt')
 }
 
-async function submit(text: string) {
-  if (!config || pending || !panel.isVisible() || state.view !== 'prompt' || typeof text !== 'string' || !text.trim() || text.length > 1200) return
-  const { language } = config
-  const { errors } = messages[language]
+function begin(text: string) {
+  if (pending || !panel.isVisible() || state.view !== 'prompt' || typeof text !== 'string' || !text.trim() || text.length > 1200) return false
   const bounds = panel.getBounds()
   const display = screen.getDisplayMatching(bounds)
   cancel()
   if (hasSession() && display.id !== target.id) {
     promptPosition = undefined
-    state.message = errors.screenChanged
+    state.message = messages[state.config.language].errors.screenChanged
     show('prompt')
-    return
+    return false
   }
   target = display
   promptPosition = bounds
+  return true
+}
+
+function recordMarks(result: Mark[]) {
+  const changed = result.flatMap((mark, i) => marks.includes(mark) || isMask(mark) ? [] : [i])
+  future.length = 0
+  history.push(marks)
+  if (history.length > 10) history.shift()
+  marks = result
+  return changed
+}
+
+async function submit(text: string) {
+  if (!config || !begin(text)) return
+  const { language } = config
+  const { errors } = messages[language]
   const request = new AbortController()
   pending = request
   try {
@@ -241,11 +278,7 @@ async function submit(text: string) {
       show('prompt')
       return
     }
-    const changed = result.flatMap((mark, i) => marks.includes(mark) || isMask(mark) ? [] : [i])
-    future.length = 0
-    history.push(marks)
-    if (history.length > 10) history.shift()
-    marks = result
+    const changed = recordMarks(result)
     state.revision++
     displayMarks(changed)
     show('prompt')
@@ -259,6 +292,146 @@ async function submit(text: string) {
   }
 }
 
+function taskReply(
+  request: AbortController, status: TaskStatus, present: (state: TaskStatus) => void, choices?: (TargetPoint & { target: string })[],
+  interpret?: (answer: string) => Promise<number>
+) {
+  const token = randomUUID()
+  const channel = choices ? 'choose-task' : 'approve-task'
+  const expiresAt = choices ? undefined : Date.now() + 45_000
+  return new Promise<number>((resolve, reject) => {
+    let closed = false
+    const timer = expiresAt ? setTimeout(expire, 45_000) : undefined
+    function finish(index: number, error?: Error) {
+      if (closed) return
+      closed = true
+      clearTimeout(timer)
+      ipcMain.removeListener(channel, reply)
+      request.signal.removeEventListener('abort', abort)
+      if (error) reject(error)
+      else resolve(index)
+    }
+    function expire() { finish(-1, new TaskError('timeout')) }
+    function abort() { finish(-1, request.signal.reason) }
+    async function reply(event: IpcMainEvent, supplied: unknown, answer: unknown) {
+      if (!fromPanel(event) || pending !== request || supplied !== token || state.task?.token !== token) return
+      if (expiresAt && Date.now() >= expiresAt) return expire()
+      if (!choices) return finish(0)
+      if (typeof answer !== 'string' || answer.length > 120) return
+      const index = choiceIndex(answer, choices)
+      if (index >= 0) return finish(index)
+      const task = state.task
+      if (!task || task.readingChoice) return
+      if (interpret && needsInterpretation(answer, choices)) {
+        task.readingChoice = true
+        publish()
+        const resolved = await interpret(answer).catch(() => -1)
+        if (closed || pending !== request || state.task !== task) return
+        task.readingChoice = false
+        if (resolved >= 0 && resolved < choices.length) return finish(resolved)
+      }
+      task.invalidChoice = true
+      publish()
+    }
+    request.signal.addEventListener('abort', abort, { once: true })
+    ipcMain.on(channel, reply)
+    present({ ...status, token, expiresAt })
+  })
+}
+
+async function runTask(text: string) {
+  if (!config || !state.computerAvailable || !begin(text)) return
+  const { language } = config
+  const { computer } = messages[language]
+  const request = new AbortController()
+  const { signal } = request
+  pending = request
+  const masks = marks.filter(isMask)
+  const origin = screen.getCursorScreenPoint()
+  let previous = {
+    x: Math.max(0, Math.min(1000, (origin.x - target.bounds.x) * 1000 / target.bounds.width)),
+    y: Math.max(0, Math.min(1000, (origin.y - target.bounds.y) * 1000 / target.bounds.height))
+  }
+  let sequence = 0
+  const hideControls = () => {
+    panel.hide()
+    if (masks.length) draw(masks)
+    else overlay.hide()
+  }
+  const present = (status: TaskStatus, point?: Step) => {
+    signal.throwIfAborted()
+    state.task = status
+    if (point) {
+      overlay.setBounds(target.bounds)
+      const { x, y } = point
+      const phase = status.phase === 'confirm' ? 'confirm' : status.phase === 'executing' ? 'click' : 'move'
+      draw(masks, [], undefined, { x, y, phase, from: previous, sequence: ++sequence })
+      previous = { x, y }
+      overlay.showInactive()
+    } else if (masks.length) draw(masks)
+    else overlay.hide()
+    show('task', status.phase === 'confirm', point ? [point] : [])
+  }
+  let animate: number[] = []
+  try {
+    const stop = () => { if (pending === request) cancelRequest() }
+    if (!globalShortcut.register('Escape', stop)) throw new TaskError('noStop')
+    const timeout = setTimeout(() => {
+      if (pending === request) cancelRequest(computer.limit)
+    }, 240_000)
+    signal.addEventListener('abort', () => {
+      clearTimeout(timeout)
+      globalShortcut.unregister('Escape')
+    }, { once: true })
+
+    const result = await runComputerTask({
+      config, goal: text.trim(), display: target, marks, signal, transport,
+      hide: hideControls, present,
+      confirm: async (status, point) => {
+        await taskReply(request, status, next => present(next, point))
+      },
+      chooseApp: (status, labels) => taskReply(request, status, next => {
+        signal.throwIfAborted()
+        state.task = next
+        show('task', true)
+      }, labels.map((target, i) => ({ target, x: i % 2 * 100, y: Math.floor(i / 2) * 100 }))),
+      choose: (status, choices, interpret) => taskReply(request, status, next => {
+        signal.throwIfAborted()
+        state.task = next
+        overlay.setBounds(target.bounds)
+        const points = choices.map(({ x, y }) => ({ x, y }))
+        draw(masks, [], points)
+        overlay.showInactive()
+        show('task', true, points)
+      }, choices, interpret)
+    })
+    if (signal.aborted) return
+    if (result.kind === 'done') {
+      if (marks.length + result.marks.length > 32) throw new AppError('markLimit')
+      if (result.marks.length) animate = recordMarks([...marks, ...result.marks])
+      state.revision++
+      state.completed = true
+    }
+    state.message = result.summary
+  } catch (error) {
+    if (signal.aborted) return
+    state.accessibility = error instanceof TaskError && error.code === 'access'
+    state.permission = error instanceof PermissionError
+    state.message = error instanceof TaskError ? computer[error.code]
+      : error instanceof AppError && error.key === 'invalidResult' ? computer.invalid
+      : error instanceof AppError ? errorMessage(error, language, 'annotation') : computer.failed
+  } finally {
+    if (pending === request) {
+      request.abort()
+      pending = undefined
+      state.task = undefined
+      displayMarks(animate)
+      // Leave a successfully activated application in front.
+      show('prompt', !state.completed)
+    }
+  }
+}
+
 function fromPanel(event: IpcMainEvent | Electron.IpcMainInvokeEvent) {
   return event.sender === panel.webContents && event.senderFrame === panel.webContents.mainFrame
 }
@@ -268,6 +441,7 @@ function wire() {
     if (channel === 'state' && fromPanel(event)) publish()
     if (channel === 'marks' && event.sender === overlay.webContents) draw()
   })
+  ipcMain.on('run-task', (event, goal) => { if (fromPanel(event)) void runTask(goal) })
   ipcMain.on('submit', (event, text) => { if (fromPanel(event)) void submit(text) })
   ipcMain.on('action', (event, action: Action) => {
     if (!fromPanel(event)) return
@@ -277,6 +451,9 @@ function wire() {
       case 'cancel': cancelRequest(); break
       case 'hide': hide(); break
       case 'prompt': case 'settings': open(action); break
+      case 'accessibility':
+        if (mac && state.accessibility) void shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility')
+        break
       case 'permission':
         if (mac) void shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture')
     }
@@ -382,6 +559,10 @@ async function start() {
   if (mac && app.dock) {
     if (!app.dock.isVisible()) await app.dock.show()
     app.dock.setIcon(nativeImage.createFromPath(join(app.getAppPath(), 'resources', 'icon.png')))
+  }
+  // Observe external app activation before the user summons the prompt.
+  if (state.computerAvailable && process.env.ELECTRON_RENDERER_URL && systemPreferences.isTrustedAccessibilityClient(false)) {
+    void getDriver().catch(() => {})
   }
   initialized = true
   show(config ? 'prompt' : 'settings')

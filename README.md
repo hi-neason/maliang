@@ -1,20 +1,22 @@
 <p align="center"><img src="resources/icon.png" width="84" alt=""></p>
 <h1 align="center">Maliang · 马良</h1>
-<p align="center"><strong>Describe what to mark. See it drawn on your desktop.</strong></p>
-<p align="center">English · <a href="README.zh-CN.md">简体中文</a> · <a href="#quick-start">Quick start</a> · <a href="#privacy-and-masking">Privacy</a> · <a href="LICENSE">MIT</a></p>
+<p align="center"><strong>Give your Mac a task. Pick the right target on screen.</strong></p>
+<p align="center">English · <a href="README.zh-CN.md">简体中文</a> · <a href="#quick-start">Quick start</a> · <a href="#computer-use">Computer Use</a> · <a href="#privacy-and-masking">Privacy</a> · <a href="LICENSE">MIT</a></p>
 
-Maliang is an open-source desktop annotation tool. Type a request in the floating prompt and a vision model finds the targets on your screen. Maliang draws on a transparent layer that lets clicks pass through to the app underneath. You can keep working, revise a single mark, or clear everything without changing the original document.
+Maliang is an open-source desktop assistant for Mac. Describe a goal in your own words, such as “Find where I can change notification settings in DingTalk,” and press **Return**. A vision model reads the screen and decides what to do next. When similar controls could match, Maliang numbers them on screen and waits for your choice.
+
+For annotations alone, press **Shift Return** or click the pen. Marks appear on a transparent overlay that lets clicks pass through. Clearing them leaves the underlying document untouched.
 
 ![Illustration of a release checklist with a highlighted blocker, a circled deadline and an arrow pointing to Review](docs/annotation-example.svg)
 
 *Illustration using sample data.* Try a follow-up like **“Move the arrow to the blocked item and leave the date circled.”**
 
 > [!IMPORTANT]
-> Each request sends a frame of the **entire selected display** to your configured model. The first image is unmasked, even if you ask for a mosaic. Use a trusted endpoint and [review the privacy limits](#privacy-and-masking) before sharing your screen.
+> Computer Use sends a screenshot of the **entire selected display** to your configured model even when you only ask to open an app. A task can send several screenshots. The first image is unmasked, even if you ask for a mosaic. Use a trusted endpoint and [review the privacy limits](#privacy-and-masking) before starting.
 
 ## Quick start
 
-Maliang currently runs from source. Development is focused on macOS. Windows support is experimental and has not been verified on a Windows machine.
+Maliang runs from source. Computer Use requires macOS 14 or later, Xcode Command Line Tools and a full Node.js distribution with headers. Windows supports annotations only and has yet to be verified on a Windows machine.
 
 Install [Node.js](https://nodejs.org/) 22.12 or newer and Git. If you use nvm, run `nvm install` inside the repository to use the version in [`.nvmrc`](.nvmrc).
 
@@ -38,14 +40,52 @@ Open **Settings → Vision model**. Choose a model that accepts images and can l
 | API key | Your provider's key. Leave it blank if your server does not require authentication. |
 
 1. Click **Test connection**. This sends a built-in color sample, keeping your desktop private. It checks image recognition, not coordinate accuracy.
-2. Click **Save and start**. On macOS, allow Maliang under **System Settings → Privacy & Security → Screen & System Audio Recording**, then quit and reopen the app. No microphone or Accessibility permission is required.
-3. Open a page with sample content. Press **⌘ ⇧ M** on macOS or **Ctrl Shift M** on Windows, type “Underline the page title in red” and press Return or Enter.
+2. Click **Save and start**. In **System Settings → Privacy & Security** on macOS, manually allow Maliang under **Screen & System Audio Recording** and **Accessibility**, then quit and reopen the app. Annotation alone needs only screen recording access.
+3. On a non-sensitive test page, press **⌘ ⇧ M**, type “Scroll to the FAQ, open the first question and underline the answer” and press **Return**. Press **Esc** anywhere to stop. On Windows, press **Ctrl Shift M**, type “Underline the page title in red” and press **Enter** to annotate.
 
 Click the brush beside the prompt to reopen Settings. On macOS, you can also use **⌘ ,**, the menu bar brush, or **Dock → Maliang → Model and style**. The language selector previews English and Simplified Chinese. Save to keep your choice. The initial language follows the system, falling back to English. Instructions work in either language.
 
+## Computer Use
+
+| Action | macOS 14+ | Windows |
+| --- | --- | --- |
+| Show or collapse the prompt | ⌘ ⇧ M | Ctrl Shift M |
+| Run a task | Return, ⌘ Return or the arrow button | Unavailable |
+| Annotate only | Shift Return or the pen button | Enter |
+| Stop a running task | Esc anywhere or Stop | Unavailable |
+| Collapse the idle prompt | Esc or × | Esc or × |
+| Clear all marks and stop a pending request | ⌘ ⇧ K | Ctrl Shift K |
+
+**Experimental. Stay with the task.** The model can misjudge targets and consequences. Never use this feature for secrets, real financial transactions or irreversible actions. On first use, Maliang compiles an Objective-C++ Node-API module locally. No app registration is required.
+
+### How tasks run
+
+You can describe the outcome without memorizing commands or listing clicks. The model uses your request and the current screenshot to choose one step at a time. It can activate an app, click, scroll, type in a focused field, press a key or ask you to choose a target. It checks the screen again to continue, report completion or explain what blocked it. You can ask it to mark the final result.
+
+- **Switching apps.** The task panel shows the search term, app icon and name. Maliang matches installed apps locally and checks the foreground process and path after launch. You choose between multiple matches. The full app list stays on your Mac.
+- **Web search.** Name Baidu, Bing, Google or DuckDuckGo and include your search terms. Maliang can open results in a new tab in the active browser using a literal query from your request. It can also focus the address bar, open a tab or use Find.
+- **Virtual pointer.** A pointer on the overlay travels to the target. It turns amber for approval and pulses when a click is issued. Supported buttons use the macOS Accessibility press action. Controls that require mouse events can briefly move the system pointer. Maliang attempts to restore its position if you have not taken over.
+- **Locating controls.** Maliang uses macOS Accessibility information when available to refine proposed clicks and verify targets locally. When a control has no usable accessibility information, visual targeting is limited to the verified foreground window.
+
+### Choose a target or approve a step
+
+When 2–4 similar targets match, Maliang numbers them on screen and pauses to ask which you mean. For example, if two cards both have a Details button, reply “2,” “the one on the right” or the option label. You can also click a numbered option in the task panel to resume. Numbers, clear directions and matching labels resolve locally. For other descriptions, the model receives your reply, the candidate list and the original frame to identify one option. **Choosing a target never authorizes a sensitive action.**
+
+Click the brush in the menu bar or prompt, open **Settings → Permissions**, select a mode and save. Existing configurations default to Smart approval.
+
+| Mode | When Maliang pauses |
+| --- | --- |
+| Ask every time | Before launching an app, searching the web, clicking, scrolling, pressing keys or typing. |
+| Smart approval (default) | Before sending, deleting, paying or taking an uncertain step. Routine navigation and drafting your exact text in a verified, focused editor can proceed automatically. |
+| Full access | Skips step approvals, including sending and deleting. Stay with the task because mistakes may be irreversible. |
+
+All modes respect system permissions, block protected fields, check foreground targets and ask you to resolve ambiguity. For an unlabeled icon, Maliang can send the full screen and a 3× close-up for a second assessment. **Allow this step** approves one action and expires after **45 seconds**. If an app fails to acknowledge a press, Maliang checks the screen and avoids replaying the input.
+
+Each task uses one display for up to **12 input steps or 4 minutes**. Maliang supports single-line text entry and a small set of keys. Voice input and command execution are unsupported. Press **Esc** anywhere or click **Stop** to cancel. Annotation undo cannot reverse actions already taken in another app.
+
 ## Annotate and revise
 
-Open the prompt on the display you want to annotate, or drag it by the six dots before your first request. Try these instructions in sequence on a checklist like the one above.
+Open the prompt on the target display or drag it there by the six dots before your first request. Send each annotation with **Shift Return** or the pen on Mac, or **Enter** on other platforms. Try these instructions in sequence on a checklist like the one above.
 
 | Goal | Instruction |
 | --- | --- |
@@ -53,13 +93,6 @@ Open the prompt on the display you want to annotate, or drag it by the six dots 
 | Add a mark | “Also point a blue arrow at Review.” |
 | Edit one mark | “Make just the arrow a bold green marker stroke and add the note ‘Start here’.” |
 | Remove one mark | “Remove the circle around the date.” |
-
-| Action | macOS | Windows |
-| --- | --- | --- |
-| Show or collapse the prompt | ⌘ ⇧ M | Ctrl Shift M |
-| Send | Return | Enter |
-| Collapse the prompt | Esc or × | Esc or × |
-| Clear all marks and stop a pending request | ⌘ ⇧ K | Ctrl Shift K |
 
 - **Continue editing** with the pen on the compact toolbar. Collapsing the prompt keeps your marks visible.
 - **Undo and redo** up to 10 steps with the curved arrows. A successful new change clears the redo history.
@@ -89,6 +122,7 @@ Request red, orange, green, blue, purple, yellow, cyan, pink, white or black. An
 ## Privacy and masking
 
 - **What leaves your device.** Each annotation request sends a JPEG of the target display, your instruction and the current marks, including coordinates and note text. Maliang does not continuously record or save screenshots. Your provider's retention policy applies.
+- **Computer Use.** The same model receives task instructions, screenshots, action history, optional target close-ups and free-form clarifications. Hide unrelated content across the entire display before starting. Approval prompts cannot guarantee that the model will detect every sensitive action.
 - **What the model can see.** It needs the original image to find new targets. On later requests, Maliang overwrites pixels within existing mosaic and solid masks before encoding the JPEG. Newly visible or missed content can still reach the provider.
 - **What viewers can see.** A mosaic uses opaque generated blocks independent of the source pixels. Solid redaction uses black. Both cover only the desktop overlay. Sharing the underlying application window directly can expose the original content.
 - **What stays local.** Settings live in `model.json` under Electron's `userData` directory. Electron `safeStorage` encrypts the API key. Changing the endpoint requires entering the key again.
@@ -99,7 +133,7 @@ Request red, orange, green, blue, purple, yellow, cyan, pink, white or black. An
 
 Maliang uses Electron, React, TypeScript and SVG. [Capture](src/main/capture.ts) prepares a single frame, the [vision client](src/main/vision.ts) validates model output, and the [overlay](src/renderer/Overlay.tsx) projects coordinates from a 0–1000 range to the display. Follow-up requests update only the affected marks. Translations live in [src/locales](src/locales).
 
-`npm run dev` restarts the app after changes to `src/` or `resources/`. A restart discards marks, history and unsent text. Saved settings persist. Press Ctrl+C to stop the development process.
+`npm run dev` restarts the app after changes to `src/`, `native/` or `resources/`. A restart discards marks, history and unsent text. Saved settings persist. Press Ctrl+C to stop the development process.
 
 | Command | Purpose |
 | --- | --- |

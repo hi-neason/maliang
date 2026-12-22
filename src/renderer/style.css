@@ -47,6 +47,16 @@ h1 { margin: 0 0 4px }
 }
 .settings section { flex: none }
 .settings .appearance { margin: 0 }
+.approval-modes label {
+  flex-wrap: nowrap; align-items: flex-start; gap: 10px; padding: 11px 13px;
+  background: white; border: 1px solid var(--line); border-radius: 10px; cursor: pointer;
+}
+.approval-modes label:hover { background: #faf7f0 }
+.approval-modes label:has(:checked) { background: #fff3ed; border-color: var(--verm) }
+.approval-modes input { flex: none; margin: 3px 0 0; accent-color: var(--verm); cursor: pointer }
+.approval-modes small { display: block; margin-top: 2px }
+.permission-note { margin-top: 14px; font-size: 12px }
+.permission-note strong { display: block; color: #a03417; margin-bottom: 5px }
 .swatches { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; margin-top: 9px }
 .swatches label {
   margin: 0; position: relative; flex-direction: column; justify-content: center; gap: 3px;
@@ -82,6 +92,10 @@ h1 { margin: 0 0 4px }
 .preview .mask-hint { color: #a03417 }
 .settings .model-fields { margin-top: 12px }
 .settings .notice { margin: 20px 0 12px; padding: 12px; border-radius: 9px; background: #f1f3ef; align-items: flex-start }
+.settings .notice:has(+ .task-hint) { margin: 12px 0 8px; padding: 8px }
+.settings section:has(.task-hint) .model-fields { margin-top: 0 }
+.settings section:has(.task-hint) .model-fields label { margin-top: 7px }
+.task-hint { display: flex; gap: 6px; font-size: 12px }
 .settings footer { padding-top: 12px }
 p { margin: 0; color: var(--soft); font-size: 13px }
 fieldset { padding: 0; border: 0; margin: 4px 0 0; min-width: 0 }
@@ -167,6 +181,11 @@ footer button { border: 1px solid var(--line); height: 41px; padding: 0 20px; fo
 .send { flex: 0 0 22px; height: 22px; border-radius: 50%; color: #0d3041; background: #aef6ff }
 .send:hover { background: #ebffff }
 .prompt .row:has(.mark-actions) .current { right: 94px; width: 76px }
+.annotate { flex: 0 0 24px; height: 23px; border-radius: 4px; color: #d9f9ff }
+.annotate:enabled:hover { background: #d7faff24 }
+.annotate + .send { margin-left: 5px }
+.prompt .row:has(.annotate) .current { right: 38px }
+.prompt .row:has(.mark-actions):has(.annotate) .current { right: 122px; width: 54px }
 .mark-actions {
   display: flex; align-items: center; gap: 1px; padding-left: 4px; margin-left: 6px;
   border-left: 1px solid #d7faff40; height: 16px;
@@ -177,7 +196,9 @@ footer button { border: 1px solid var(--line); height: 41px; padding: 0 20px; fo
 .mark-actions .clear:enabled:hover { color: #ffd8cb; background: #ff90662e }
 .prompt button:focus-visible { outline-color: #b4faff; outline-offset: 1px }
 .warning { height: 44px; padding: 0 12px 6px; display: flex; align-items: center; font-size: 12px; gap: 8px; color: #ffdfce }
+.warning.completed { color: #b3fae3 }
 .warning .link { color: white }
+.warning span { max-height: 100%; overflow: auto; overflow-wrap: anywhere; user-select: text }
 .warning .link:hover { background: #ffffff1c }
 @media (prefers-reduced-motion: reduce) {
   .prompt::before, .prompt::after, .current path { animation: none }
@@ -191,5 +212,47 @@ footer button { border: 1px solid var(--line); height: 41px; padding: 0 20px; fo
 .toolbar button:not(.icon) { padding: 6px 9px; font-size: 13px; gap: 4px }
 .toolbar .clear { background: #ffede6; color: #b43915 }
 .toolbar .clear:hover { background: #ffdccd }
+.task-view { padding: 0 }
+.task {
+  display: flex; flex-direction: column; gap: 7px; padding: 9px 13px;
+  background: linear-gradient(125deg, #173345fa, #202839fa); color: #f2fbff;
+  border: 1px solid #b4faff66; border-radius: 10px; font-size: 13px;
+}
+.task header { margin: 0; color: #b9d0df; font-size: 12px }
+.task header strong { font-size: 14px; color: #f2fbff }
+.task .spin, .task-detail strong, .ai-match { color: #aef6ff }
+.task button { padding: 5px 9px; gap: 4px; border-radius: 6px; background: #ffffff14; color: white }
+.task button:hover { background: #ffffff29 }
+.task-detail { flex: 1; overflow: auto; overflow-wrap: anywhere; user-select: text }
+.task-detail p { color: #c1d6e5; margin-top: 2px }
+.task-value { white-space: pre-wrap; background: #06192580; border-radius: 4px; padding: 3px 7px; margin-top: 3px }
+.app-search, .app-match { display: flex; align-items: center; min-width: 0; gap: 9px }
+.app-search {
+  flex: 1; padding: 0 12px; border-radius: 7px; border: 1px solid #b4faff26;
+  background: #06192566; color: #cee3ef; font-size: 15px;
+}
+.app-search svg { color: #96d9e6 }
+.app-search bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.app-search > bdi { flex: 1 }
+.app-match { max-width: 63%; color: #f5fbff; font-weight: 600 }
+.app-match img { flex: none; object-fit: contain }
+@media (prefers-reduced-motion: no-preference) {
+  .app-match { animation: reveal-match 160ms ease-out }
+  @keyframes reveal-match { from { opacity: 0; transform: translateX(-4px) } }
+}
+.task footer { border-top: 1px solid #ffffff26; padding-top: 7px; font-size: 12px; color: #fbe2b4 }
+.task footer button { font-variant-numeric: tabular-nums; margin-left: auto; flex: none; height: 32px; background: #aef6ff; border: none; color: #0d3041 }
+.task footer button:hover { background: #ebffff }
+.choices { flex: 1; min-height: 0; display: grid; grid-template-rows: 1fr auto 28px; gap: 6px }
+.choice-question { overflow: auto; overflow-wrap: anywhere; line-height: 17px }
+.choice-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px }
+.choice-options button { height: 28px; justify-content: flex-start; gap: 8px; padding: 0 7px }
+.choice-options strong { background: #aef6ff; color: #0d3041; border-radius: 4px; font-size: 12px; width: 18px; flex: none }
+.choice-options bdi { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.choice-answer { display: flex; gap: 6px }
+.choice-answer input { flex: 1; min-width: 0; background: #06192580; border: 1px solid #b4faff66; border-radius: 6px; padding: 0 9px }
+.choice-answer input:focus-visible { outline: none; border-color: #aef6ff }
+.choice-answer input::placeholder { color: #c1d6e5 }
+.choice-answer input[aria-invalid=true]::placeholder { color: #ffd5b3 }
 .spin { animation: turn 1s linear infinite; color: var(--verm) }
 @keyframes turn { to { transform: rotate(360deg) } }

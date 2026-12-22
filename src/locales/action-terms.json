@@ -1,0 +1,11 @@
+{
+  "ordinal": "^(?:选(?:择)?|第|选第|#|option\\s*)?([1-4一二三四])(?:号|个|个按钮|号按钮)?$",
+  "numbers": ["一", "二", "三", "四"],
+  "ordinals": ["first", "second", "third", "fourth"],
+  "directions": [["left", "left one", "the left one", "leftmost", "左", "左边", "左侧", "左边的", "左边那个", "最左边"], ["right", "right one", "the right one", "rightmost", "右", "右边", "右侧", "右边的", "右边那个", "最右边"], ["top", "upper", "top one", "上", "上面", "上方", "上面的", "上面那个", "最上面"], ["bottom", "lower", "bottom one", "下", "下面", "下方", "下面的", "下面那个", "最下面"]],
+  "sensitive": ["send","submit","publish","post","share","delete","remove","trash","erase","discard","clear","reset","buy","purchase","pay","order","transfer","checkout","subscribe","cancel subscription","confirm","allow","approve","authorize","accept","agree","sign","log in","join","invite","upload","download","save","apply","overwrite","replace","install","execute","run","close","quit","exit","leave","uninstall","disable","unsubscribe","disconnect","archive","update","merge","commit","push","ok","continue","proceed","发送","提交","发布","分享","共享","转发","删除","移除","回收站","抹掉","清除","清空","丢弃","重置","恢复出厂","购买","支付","付款","付费","转账","下单","结算","订阅","确认","确定","同意","允许","授权","批准","签署","登录","退出","注销","加入","邀请","上传","下载","保存","应用更改","覆盖","替换","安装","运行","执行","卸载","断开","归档","合并","推送","继续"],
+  "protected": ["password","passcode","one-time code","verification code","secret key","api key","security code","accessibility permission","full disk access","private key","developer console","密码","口令","验证码","密钥","私钥","安全码","辅助功能权限","完全磁盘访问","开发者控制台"],
+  "restrictedApps": ["terminal","iterm","warp","ghostty","alacritty","kitty","script editor","keychain access","passwords","1password","bitwarden","keepass","终端","脚本编辑器","钥匙串访问","密码"],
+  "generic": ["button","image","icon","unlabeled","unnamed","按钮","图片","图标","未命名","无标签"],
+  "search": ["search","find","search field","搜索","查找","搜索框"]
+}

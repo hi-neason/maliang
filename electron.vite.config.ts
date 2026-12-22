@@ -13,6 +13,7 @@ export default defineConfig(({ command }): UserConfig => {
         name: 'maliang-restart-on-save',
         buildStart() {
           this.addWatchFile(resolve('src'))
+          this.addWatchFile(resolve('native'))
           this.addWatchFile(resolve('resources'))
         }
       }]

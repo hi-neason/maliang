@@ -1,0 +1,908 @@
+// Loaded by the Electron main process. No Accessibility prompts or input on load.
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#include <node_api.h>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <initializer_list>
+#include <unistd.h>
+
+@interface MLTarget : NSObject
+@property(nonatomic, strong) id element;
+@property(nonatomic) CGPoint point;
+@property(nonatomic) pid_t pid;
+@property(nonatomic, copy) NSString *app;
+@property(nonatomic, copy) NSString *window;
+@property(nonatomic, copy) NSString *role;
+@property(nonatomic, copy) NSString *name;
+@property(nonatomic) BOOL secure;
+@property(nonatomic) BOOL focused;
+@property(nonatomic, copy) NSArray *partialAX;
+@end
+@implementation MLTarget
+@end
+
+namespace {
+// Retain at most one AX window and one single-use hit, never window titles or field values.
+static id lastWindow;
+static NSUInteger windowGeneration;
+static MLTarget *pending;
+
+static napi_value boolean(napi_env env, bool value) {
+  napi_value result;
+  napi_get_boolean(env, value, &result);
+  return result;
+}
+
+static napi_value integer(napi_env env, int32_t value) {
+  napi_value result;
+  napi_create_int32(env, value, &result);
+  return result;
+}
+
+static napi_value string(napi_env env, NSString *value) {
+  napi_value result;
+  napi_create_string_utf8(env, value.UTF8String ?: "", NAPI_AUTO_LENGTH, &result);
+  return result;
+}
+
+static NSString *argument(napi_env env, napi_value value) {
+  char16_t buffer[513];
+  size_t count = 0;
+  if (napi_get_value_string_utf16(env, value, nullptr, 0, &count) != napi_ok || count > 512 ||
+      napi_get_value_string_utf16(env, value, buffer, 513, &count) != napi_ok) return nil;
+  return [NSString stringWithCharacters:reinterpret_cast<const unichar *>(buffer) length:count];
+}
+
+static bool coordinates(napi_env env, napi_value *args, CGPoint &point) {
+  return napi_get_value_double(env, args[0], &point.x) == napi_ok &&
+         napi_get_value_double(env, args[1], &point.y) == napi_ok &&
+         std::isfinite(point.x) && std::isfinite(point.y);
+}
+
+static NSRunningApplication *foreground() {
+  return NSWorkspace.sharedWorkspace.frontmostApplication;
+}
+
+// CGWindowList is ordered front to back in the same global point space as AX.
+// An unsupported surface covering the point is a stop, never a reason to click through.
+static MLTarget *topWindow(CGPoint point) {
+  NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+  for (NSDictionary *entry in windows) {
+    NSDictionary *bounds = entry[(__bridge NSString *)kCGWindowBounds];
+    CGRect frame;
+    if (!bounds || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &frame)) return nil;
+    if (!CGRectContainsPoint(frame, point)) continue;
+    NSNumber *alpha = entry[(__bridge NSString *)kCGWindowAlpha];
+    if (!alpha) return nil;
+    if (alpha.doubleValue == 0) continue;
+    pid_t pid = [entry[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+    CGWindowID number = [entry[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+    if (pid <= 0 || !number) return nil;
+    if (pid == getpid()) {
+      if ([NSApp windowWithWindowNumber:number].ignoresMouseEvents) continue;
+      return nil;
+    }
+    NSNumber *layer = entry[(__bridge NSString *)kCGWindowLayer];
+    if (!layer || layer.intValue != kCGNormalWindowLevel || frame.size.width < 32 || frame.size.height < 32 ||
+        [entry[(__bridge NSString *)kCGWindowSharingState] intValue] == kCGWindowSharingNone) return nil;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!app || app.terminated || app.hidden || app.activationPolicy != NSApplicationActivationPolicyRegular ||
+        !app.localizedName.length || !app.bundleIdentifier.length) return nil;
+    MLTarget *target = [MLTarget new];
+    target.pid = pid;
+    target.app = app.localizedName;
+    target.window = [NSString stringWithFormat:@"cg/%d/%u/%@", pid, number, NSStringFromRect(frame)];
+    target.role = @"WindowPoint";
+    target.name = @"";
+    target.point = point;
+    return target;
+  }
+  return nil;
+}
+
+static napi_value windowAt(napi_env env, napi_callback_info info) {
+  @autoreleasepool {
+    napi_value args[2], result;
+    size_t count = 2;
+    CGPoint point;
+    napi_get_null(env, &result);
+    if (napi_get_cb_info(env, info, &count, args, nullptr, nullptr) != napi_ok ||
+        count != 2 || !coordinates(env, args, point)) return result;
+    MLTarget *window = topWindow(point);
+    if (!window) return result;
+    napi_create_object(env, &result);
+    napi_set_named_property(env, result, "pid", integer(env, window.pid));
+    napi_set_named_property(env, result, "app", string(env, window.app));
+    napi_set_named_property(env, result, "window", string(env, window.window));
+    return result;
+  }
+}
+
+static napi_value front(napi_env env, napi_callback_info) {
+  @autoreleasepool {
+    pid_t pid = foreground().processIdentifier;
+    return integer(env, pid > 0 && pid != getpid() ? pid : 0);
+  }
+}
+
+static napi_value frontName(napi_env env, napi_callback_info) {
+  @autoreleasepool {
+    return string(env, foreground().localizedName ?: @"");
+  }
+}
+
+static napi_value frontPath(napi_env env, napi_callback_info) {
+  @autoreleasepool {
+    return string(env, foreground().bundleURL.URLByResolvingSymlinksInPath.path ?: @"");
+  }
+}
+
+// Only enumerate application bundles in standard installation directories.
+// Localized names stay in the main process and are never sent to the planner.
+static napi_value applications(napi_env env, napi_callback_info) {
+  @autoreleasepool {
+    napi_value result;
+    napi_create_array(env, &result);
+    uint32_t index = 0;
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSArray *roots = @[@"/Applications", @"/Applications/Utilities", @"/System/Applications",
+                       @"/System/Applications/Utilities", [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"]];
+    NSArray *keys = @[NSURLIsApplicationKey, NSURLIsSymbolicLinkKey];
+    for (NSString *root in roots) {
+      NSURL *directory = [NSURL fileURLWithPath:root isDirectory:YES];
+      NSArray *entries = [files contentsOfDirectoryAtURL:directory includingPropertiesForKeys:keys
+                                               options:NSDirectoryEnumerationSkipsHiddenFiles error:nullptr];
+      for (NSURL *url in entries) {
+        if (![url.pathExtension.lowercaseString isEqual:@"app"]) continue;
+        NSDictionary *flags = [url resourceValuesForKeys:keys error:nullptr];
+        if (![flags[NSURLIsApplicationKey] boolValue] || [flags[NSURLIsSymbolicLinkKey] boolValue]) continue;
+        NSBundle *bundle = [NSBundle bundleWithURL:url];
+        if (!bundle.bundleIdentifier.length || [bundle.bundleIdentifier isEqual:NSBundle.mainBundle.bundleIdentifier]) continue;
+        NSMutableOrderedSet *names = [NSMutableOrderedSet orderedSetWithObject:url.lastPathComponent.stringByDeletingPathExtension];
+        NSMutableOrderedSet *aliases = [NSMutableOrderedSet orderedSet];
+        NSString *displayName = [files displayNameAtPath:url.path];
+        if (displayName.length) [names addObject:displayName.stringByDeletingPathExtension];
+        void (^readNames)(NSDictionary *) = ^(NSDictionary *info) {
+          for (NSString *key in @[@"CFBundleName", @"CFBundleDisplayName"]) {
+            id name = info[key];
+            if ([name isKindOfClass:NSString.class] && [name length]) [names addObject:name];
+          }
+          // Renamed apps can declare their previous names for local search.
+          // Keep these separate so they never shadow an installed primary name.
+          id alternates = info[@"CFBundleAlternateNames"];
+          if ([alternates isKindOfClass:NSArray.class]) {
+            for (id alias in alternates) {
+              if ([alias isKindOfClass:NSString.class] && [alias length] > 0 && [alias length] <= 100)
+                [aliases addObject:alias];
+            }
+          }
+        };
+        readNames(bundle.infoDictionary);
+        readNames(bundle.localizedInfoDictionary);
+        for (NSString *locale in @[@"zh_CN", @"zh-Hans", @"en"]) {
+          NSURL *strings = [bundle.resourceURL URLByAppendingPathComponent:
+            [locale stringByAppendingString:@".lproj/InfoPlist.strings"]];
+          if (strings) readNames([NSDictionary dictionaryWithContentsOfURL:strings error:nullptr]);
+        }
+        napi_value entry, labels;
+        napi_create_object(env, &entry);
+        napi_create_array(env, &labels);
+        uint32_t i = 0;
+        for (NSString *name in names) napi_set_element(env, labels, i++, string(env, name));
+        napi_set_named_property(env, entry, "id", string(env, bundle.bundleIdentifier));
+        napi_set_named_property(env, entry, "path", string(env, url.URLByResolvingSymlinksInPath.path));
+        napi_set_named_property(env, entry, "names", labels);
+        if (aliases.count) {
+          napi_value alternateNames;
+          napi_create_array(env, &alternateNames);
+          uint32_t j = 0;
+          for (NSString *alias in aliases) napi_set_element(env, alternateNames, j++, string(env, alias));
+          napi_set_named_property(env, entry, "aliases", alternateNames);
+        }
+        napi_set_element(env, result, index++, entry);
+      }
+    }
+    return result;
+  }
+}
+
+static napi_value restore(napi_env env, napi_callback_info info) {
+  @autoreleasepool {
+    size_t count = 1;
+    napi_value arg;
+    double number;
+    if (napi_get_cb_info(env, info, &count, &arg, nullptr, nullptr) != napi_ok || count != 1 ||
+        napi_get_value_double(env, arg, &number) != napi_ok || !(number > 0 && number <= INT32_MAX) ||
+        number != std::floor(number) || number == getpid()) return boolean(env, false);
+    pid_t pid = static_cast<pid_t>(number);
+    pid_t active = foreground().processIdentifier;
+    if (active == pid) return boolean(env, true);
+    if (active != getpid()) return boolean(env, false);
+    NSRunningApplication *target = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!target || target.terminated) return boolean(env, false);
+    // This is only a request. The caller must wait and verify front() again.
+    if (@available(macOS 14.0, *)) {
+      [NSApp yieldActivationToApplication:target];
+      return boolean(env, [target activateFromApplication:NSRunningApplication.currentApplication options:0]);
+    }
+    return boolean(env, [target activateWithOptions:0]);
+  }
+}
+
+static AXUIElementRef ax(id object) {
+  return (__bridge AXUIElementRef)object;
+}
+
+static id readAttribute(id object, CFStringRef key, bool *failed = nullptr) {
+  CFTypeRef result = nullptr;
+  if (!object) return nil;
+  AXError error = AXUIElementCopyAttributeValue(ax(object), key, &result);
+  if (error != kAXErrorSuccess) {
+    if (failed && error != kAXErrorAttributeUnsupported && error != kAXErrorNoValue &&
+        error != kAXErrorNotImplemented) *failed = true;
+    return nil;
+  }
+  return CFBridgingRelease(result);
+}
+
+static NSString *textAttribute(id object, CFStringRef key, bool *failed = nullptr) {
+  id text = readAttribute(object, key, failed);
+  return [text isKindOfClass:NSString.class] ? text : @"";
+}
+
+static bool ownedBy(id element, pid_t pid) {
+  pid_t owner = 0;
+  return element && CFGetTypeID(ax(element)) == AXUIElementGetTypeID() &&
+         AXUIElementGetPid(ax(element), &owner) == kAXErrorSuccess && owner == pid;
+}
+
+static bool sameElement(id left, id right) {
+  return left && right && CFEqual(ax(left), ax(right));
+}
+
+static bool decodeFrame(id position, id size, CGRect &frame) {
+  return position && size && CFGetTypeID((__bridge CFTypeRef)position) == AXValueGetTypeID() &&
+         CFGetTypeID((__bridge CFTypeRef)size) == AXValueGetTypeID() &&
+         AXValueGetValue((__bridge AXValueRef)position, kAXValueTypeCGPoint, &frame.origin) &&
+         AXValueGetValue((__bridge AXValueRef)size, kAXValueTypeCGSize, &frame.size) &&
+         std::isfinite(CGRectGetMidX(frame)) && std::isfinite(CGRectGetMidY(frame)) && !CGRectIsEmpty(frame);
+}
+
+static NSString *windowIdentity(id window, CGPoint point, bool &missing) {
+  bool failed = false;
+  id position = readAttribute(window, kAXPositionAttribute, &failed);
+  id size = readAttribute(window, kAXSizeAttribute, &failed);
+  if (failed) return nil;
+  if (!position || !size) {
+    missing = true;
+    return nil;
+  }
+  CGRect frame;
+  if (!decodeFrame(position, size, frame) || !CGRectContainsPoint(frame, point)) return nil;
+  if (!sameElement(lastWindow, window)) {
+    lastWindow = window;
+    ++windowGeneration;
+  }
+  return [NSString stringWithFormat:@"%lu/%@", (unsigned long)windowGeneration, NSStringFromRect(frame)];
+}
+
+static bool field(NSString *role) {
+  return [@[@"AXTextField", @"AXTextArea", @"AXComboBox", @"AXSearchField"] containsObject:role];
+}
+
+static bool control(NSString *role) {
+  return field(role) || [@[@"AXButton", @"AXLink", @"AXCheckBox", @"AXSwitch", @"AXRadioButton",
+                            @"AXMenuItem", @"AXTab", @"AXPopUpButton", @"AXTabButton", @"AXRow"] containsObject:role];
+}
+
+static MLTarget *windowPoint(CGPoint point, pid_t pid, NSArray *evidence) {
+  MLTarget *target = topWindow(point);
+  if (!target || target.pid != pid || foreground().processIdentifier != pid) return nil;
+  target.partialAX = evidence;
+  return target;
+}
+
+static MLTarget *hitTest(CGPoint point, bool keyboardTarget = false) {
+  NSRunningApplication *active = foreground();
+  pid_t pid = active.processIdentifier;
+  if (pid <= 0 || pid == getpid() || !AXIsProcessTrusted()) return nil;
+
+  id system = CFBridgingRelease(AXUIElementCreateSystemWide());
+  if (!system || AXUIElementSetMessagingTimeout(ax(system), .08f) != kAXErrorSuccess) return nil;
+  AXUIElementRef raw = nullptr;
+  // A system-wide hit test respects the actual stacking order at the point.
+  AXError error = AXUIElementCopyElementAtPosition(ax(system), point.x, point.y, &raw);
+  AXUIElementSetMessagingTimeout(ax(system), 0);
+  id element = CFBridgingRelease(raw);
+  if (!element && (error == kAXErrorNoValue || error == kAXErrorNotImplemented || error == kAXErrorSuccess))
+    return windowPoint(point, pid, @[]);
+  if (error != kAXErrorSuccess) return nil;
+  if (!ownedBy(element, pid)) return nil;
+  if (keyboardTarget) {
+    // A hit inside an editor can be its selection or an inline text child.
+    // Prefer the keyboard owner only when its bounds contain this exact hit.
+    id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    if (!app) return nil;
+    AXUIElementSetMessagingTimeout(ax(app), .06f);
+    id focused = readAttribute(app, kAXFocusedUIElementAttribute);
+    if (ownedBy(focused, pid) && !sameElement(focused, element)) {
+      AXUIElementSetMessagingTimeout(ax(focused), .04f);
+      AXUIElementSetMessagingTimeout(ax(element), .04f);
+      CGRect rect;
+      if (field(textAttribute(focused, kAXRoleAttribute)) &&
+          sameElement(readAttribute(focused, kAXWindowAttribute), readAttribute(element, kAXWindowAttribute)) &&
+          decodeFrame(readAttribute(focused, kAXPositionAttribute), readAttribute(focused, kAXSizeAttribute), rect) &&
+          CGRectContainsPoint(rect, point)) element = focused;
+    }
+  }
+  id original = element;
+  AXUIElementSetMessagingTimeout(ax(element), .08f);
+  bool failed = false;
+  NSString *role = textAttribute(element, kAXRoleAttribute, &failed);
+  if (failed) return nil;
+  // Captions and icons inside controls often receive the hit instead of their parent.
+  id child = element;
+  for (int depth = 0; depth < 7 && !control(role); ++depth) {
+    if (![@[@"AXStaticText", @"AXImage", @"AXGroup", @"AXCell"] containsObject:role]) break;
+    id parent = readAttribute(child, kAXParentAttribute, &failed);
+    if (failed) return nil;
+    if (!parent) break;
+    if (!ownedBy(parent, pid)) return nil;
+    AXUIElementSetMessagingTimeout(ax(parent), .08f);
+    NSString *parentRole = textAttribute(parent, kAXRoleAttribute, &failed);
+    if (failed || [parentRole isEqual:@"AXSecureTextField"]) return nil;
+    if (control(parentRole)) {
+      element = parent;
+      role = parentRole;
+      break;
+    }
+    if (![@[@"AXGroup", @"AXCell"] containsObject:parentRole]) break;
+    child = parent;
+  }
+
+  if ([readAttribute(element, kAXEnabledAttribute, &failed) isEqual:@NO] || failed) return nil;
+  NSString *subrole = readAttribute(element, kAXSubroleAttribute, &failed) ?: @"";
+  if (failed || ![subrole isKindOfClass:NSString.class]) return nil;
+  bool secure = [subrole isEqual:@"AXSecureTextField"] || [role isEqual:@"AXSecureTextField"];
+  id window = [role isEqual:@"AXWindow"] ? element : readAttribute(element, kAXWindowAttribute, &failed);
+  if (failed || (window && !ownedBy(window, pid))) return nil;
+  bool missing = !window;
+  NSString *token = nil;
+  if (window) {
+    AXUIElementSetMessagingTimeout(ax(window), .08f);
+    token = windowIdentity(window, point, missing);
+  }
+  if (!token) {
+    if (!missing || secure) return nil;
+    if (original != element && ([readAttribute(original, kAXEnabledAttribute, &failed) isEqual:@NO] ||
+        [readAttribute(original, kAXSubroleAttribute, &failed) isEqual:@"AXSecureTextField"] || failed)) return nil;
+    NSString *label = control(role) ? textAttribute(element, kAXTitleAttribute, &failed) : @"";
+    if (!label.length && control(role)) label = textAttribute(element, kAXDescriptionAttribute, &failed);
+    if (failed) return nil;
+    return windowPoint(point, pid, @[original, element, role, subrole, label, window ?: NSNull.null]);
+  }
+
+  MLTarget *target = [MLTarget new];
+  target.pid = pid;
+  target.app = active.localizedName ?: @"";
+  target.window = token;
+  target.point = point;
+  target.element = element;
+  target.secure = secure;
+  target.role = [@[@"AXSwitch", @"AXSearchField"] containsObject:subrole] ? subrole : role;
+  target.name = @"";
+  if (control(role) && !target.secure) {
+    NSString *name = textAttribute(element, kAXTitleAttribute);
+    if (!name.length) name = textAttribute(element, kAXDescriptionAttribute);
+    if (name.length <= 200) target.name = [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  } else if ([role isEqual:@"AXStaticText"] && !secure) {
+    // Some custom list views expose only the caption at the hit point.
+    // Never read the value of an editable control.
+    NSString *caption = textAttribute(element, kAXValueAttribute);
+    if (caption.length <= 80) target.name = [caption stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  }
+  id application = CFBridgingRelease(AXUIElementCreateApplication(pid));
+  if (!application) return nil;
+  AXUIElementSetMessagingTimeout(ax(application), .08f);
+  target.focused = sameElement(readAttribute(application, kAXFocusedUIElementAttribute), element);
+  return foreground().processIdentifier == pid ? target : nil;
+}
+
+static napi_value inspect(napi_env env, napi_callback_info info) {
+  @autoreleasepool {
+    pending = nil;
+    napi_value args[3], result;
+    size_t count = 3;
+    CGPoint point;
+    bool keyboardTarget = false;
+    if (napi_get_cb_info(env, info, &count, args, nullptr, nullptr) == napi_ok && count >= 2 &&
+        (count == 2 || napi_get_value_bool(env, args[2], &keyboardTarget) == napi_ok) &&
+        coordinates(env, args, point)) pending = hitTest(point, keyboardTarget);
+    if (!pending) {
+      napi_get_null(env, &result);
+      return result;
+    }
+    napi_create_object(env, &result);
+    napi_set_named_property(env, result, "pid", integer(env, pending.pid));
+    napi_set_named_property(env, result, "app", string(env, pending.app));
+    napi_set_named_property(env, result, "window", string(env, pending.window));
+    napi_set_named_property(env, result, "role", string(env, pending.role));
+    napi_set_named_property(env, result, "name", string(env, pending.name));
+    napi_set_named_property(env, result, "secure", boolean(env, pending.secure));
+    napi_set_named_property(env, result, "focused", boolean(env, pending.focused));
+    return result;
+  }
+}
+
+// A partial traversal must never turn several matches into a single automatic click.
+using LookupClock = std::chrono::steady_clock;
+static bool withinBudget(id element, LookupClock::time_point deadline) {
+  float remaining = std::chrono::duration<float>(deadline - LookupClock::now()).count();
+  return element && remaining > .001f &&
+         AXUIElementSetMessagingTimeout(ax(element), MIN(.015f, remaining)) == kAXErrorSuccess;
+}
+
+static NSArray *lookupAttributes(id element, NSArray *keys, LookupClock::time_point deadline) {
+  if (!withinBudget(element, deadline)) return nil;
+  CFArrayRef raw = nullptr;
+  AXError status = AXUIElementCopyMultipleAttributeValues(ax(element), (__bridge CFArrayRef)keys, 0, &raw);
+  NSArray *values = CFBridgingRelease(raw);
+  if (status != kAXErrorSuccess || values.count != keys.count) return nil;
+  NSMutableArray *result = [values mutableCopy];
+  for (NSUInteger i = 0; i < values.count; ++i) {
+    AXValueRef item = (__bridge AXValueRef)values[i];
+    if (CFGetTypeID(item) != AXValueGetTypeID() || AXValueGetType(item) != kAXValueTypeAXError) continue;
+    AXError error;
+    if (!AXValueGetValue(item, kAXValueTypeAXError, &error) ||
+        (error != kAXErrorAttributeUnsupported && error != kAXErrorNoValue)) return nil;
+    result[i] = NSNull.null;
+  }
+  return result;
+}
+
+static bool visibleAtCenter(id element, pid_t pid, CGPoint point, LookupClock::time_point deadline) {
+  id system = CFBridgingRelease(AXUIElementCreateSystemWide());
+  if (!withinBudget(system, deadline)) return false;
+  AXUIElementRef raw = nullptr;
+  AXError status = AXUIElementCopyElementAtPosition(ax(system), point.x, point.y, &raw);
+  AXUIElementSetMessagingTimeout(ax(system), 0);
+  id top = CFBridgingRelease(raw);
+  if (status != kAXErrorSuccess) return false;
+  // A label or image can cover the center of its enclosing button.
+  for (int depth = 0; depth < 3 && !sameElement(top, element); ++depth) {
+    if (!ownedBy(top, pid) || !withinBudget(top, deadline)) return false;
+    top = readAttribute(top, kAXParentAttribute);
+  }
+  return sameElement(top, element);
+}
+
+static napi_value findControls(napi_env env, napi_callback_info info) {
+  @autoreleasepool {
+    pending = nil;
+    napi_value fallback, arg, result;
+    napi_get_null(env, &fallback);
+    size_t count = 1;
+    if (napi_get_cb_info(env, info, &count, &arg, nullptr, nullptr) != napi_ok || count != 1) return fallback;
+    NSCharacterSet *spaces = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    NSString *query = [argument(env, arg) stringByTrimmingCharactersInSet:spaces];
+    pid_t pid = foreground().processIdentifier;
+    if (!query.length || query.length > 200 || pid <= 0 || pid == getpid() || !AXIsProcessTrusted()) return fallback;
+
+    constexpr NSUInteger limit = 256;
+    auto deadline = LookupClock::now() + std::chrono::milliseconds(95);
+    id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    if (!withinBudget(app, deadline)) return fallback;
+    id window = readAttribute(app, kAXFocusedWindowAttribute);
+    if (!ownedBy(window, pid)) return fallback;
+    NSArray *windowKeys = @[@"AXRole", @"AXMinimized", @"AXPosition", @"AXSize"];
+    NSArray *initial = lookupAttributes(window, windowKeys, deadline);
+    CGRect bounds;
+    if (![initial[0] isEqual:@"AXWindow"] || [initial[1] isEqual:@YES] ||
+        !decodeFrame(initial[2], initial[3], bounds)) return fallback;
+
+    NSMutableArray *nodes = [NSMutableArray arrayWithObject:window];
+    NSMutableSet *seen = [NSMutableSet set];
+    NSMutableSet *frames = [NSMutableSet set];
+    napi_create_array(env, &result);
+    for (NSUInteger index = 0; index < nodes.count; ++index) {
+      id node = nodes[index];
+      if (!ownedBy(node, pid) || LookupClock::now() >= deadline) return fallback;
+      if ([seen containsObject:node]) continue;
+      [seen addObject:node];
+      NSArray *meta = lookupAttributes(node, @[@"AXRole", @"AXSubrole", @"AXEnabled"], deadline);
+      NSString *role = meta[0];
+      if (![role isKindOfClass:NSString.class] || !role.length) return fallback;
+      if ([role isEqual:@"AXSecureTextField"] || [meta[1] isEqual:@"AXSecureTextField"]) continue;
+
+      // Limit the AX response itself, even for virtualized tables with thousands of rows.
+      if (!withinBudget(node, deadline)) return fallback;
+      CFArrayRef raw = nullptr;
+      AXError status = AXUIElementCopyAttributeValues(ax(node), kAXChildrenAttribute, 0,
+                                                     limit - nodes.count + 1, &raw);
+      NSArray *children = CFBridgingRelease(raw);
+      if (status == kAXErrorSuccess) {
+        if (!children || nodes.count + children.count > limit) return fallback;
+        [nodes addObjectsFromArray:children];
+      } else if (status == kAXErrorIllegalArgument) {
+        // Index zero can be out of range on an empty child list. Verify before treating it as a leaf.
+        CFIndex length = 0;
+        if (!withinBudget(node, deadline) ||
+            AXUIElementGetAttributeValueCount(ax(node), kAXChildrenAttribute, &length) != kAXErrorSuccess ||
+            length != 0) return fallback;
+      } else if (status != kAXErrorAttributeUnsupported && status != kAXErrorNoValue) return fallback;
+      if (!index && !children.count) return fallback;
+      if (!control(role) || [meta[2] isEqual:@NO]) continue;
+
+      // Never request titles for windows, field values, or labels of secure controls.
+      NSArray *attrs = lookupAttributes(node, @[@"AXTitle", @"AXDescription", @"AXPosition", @"AXSize", @"AXWindow"], deadline);
+      if (!attrs) return fallback;
+      NSString *name = [attrs[0] isKindOfClass:NSString.class] ? attrs[0] : @"";
+      if (!name.length && [attrs[1] isKindOfClass:NSString.class]) name = attrs[1];
+      name = [name stringByTrimmingCharactersInSet:spaces];
+      if ([name caseInsensitiveCompare:query] != NSOrderedSame) continue;
+      CGRect frame;
+      if (!sameElement(attrs[4], window) || !decodeFrame(attrs[2], attrs[3], frame)) return fallback;
+      NSValue *key = [NSValue valueWithRect:frame];
+      if ([frames containsObject:key]) continue;
+      CGPoint point = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+      if (frames.count >= 4 || !CGRectContainsPoint(bounds, point) ||
+          !visibleAtCenter(node, pid, point, deadline)) return fallback;
+      napi_value entry, x, y;
+      napi_create_object(env, &entry);
+      napi_create_double(env, point.x, &x);
+      napi_create_double(env, point.y, &y);
+      napi_set_named_property(env, entry, "x", x);
+      napi_set_named_property(env, entry, "y", y);
+      napi_set_named_property(env, entry, "name", string(env, name));
+      napi_set_element(env, result, (uint32_t)frames.count, entry);
+      [frames addObject:key];
+    }
+    if (!withinBudget(app, deadline) || !sameElement(window, readAttribute(app, kAXFocusedWindowAttribute))) return fallback;
+    NSArray *finalWindow = lookupAttributes(window, windowKeys, deadline);
+    CGRect finalBounds;
+    if (![finalWindow[0] isEqual:@"AXWindow"] || [finalWindow[1] isEqual:@YES] ||
+        !decodeFrame(finalWindow[2], finalWindow[3], finalBounds) || !CGRectEqualToRect(bounds, finalBounds) ||
+        foreground().processIdentifier != pid || LookupClock::now() >= deadline) return fallback;
+    return result;
+  }
+}
+
+static bool ready(pid_t pid) {
+  CGEventFlags modifiers = kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate |
+                           kCGEventFlagMaskControl | kCGEventFlagMaskShift;
+  return foreground().processIdentifier == pid &&
+         !(CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & modifiers);
+}
+
+static bool postPair(pid_t pid, CGEventRef down, CGEventRef up) {
+  bool dispatch = down && up && ready(pid);
+  if (dispatch) {
+    CGEventSetFlags(down, 0);
+    CGEventSetFlags(up, 0);
+    CGEventPostToPid(pid, down);
+    CGEventPostToPid(pid, up);
+  }
+  if (down) CFRelease(down);
+  if (up) CFRelease(up);
+  return dispatch;
+}
+
+static bool mouseClick(MLTarget *target) {
+  // PID-targeted mouse events bypass normal window-server hit testing.
+  // For real pointer events recheck the top window immediately before posting.
+  CGEventRef move = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, target.point, kCGMouseButtonLeft);
+  CGEventRef down = CGEventCreateMouseEvent(nullptr, kCGEventLeftMouseDown, target.point, kCGMouseButtonLeft);
+  CGEventRef up = CGEventCreateMouseEvent(nullptr, kCGEventLeftMouseUp, target.point, kCGMouseButtonLeft);
+  bool dispatch = move && down && up && topWindow(target.point).pid == target.pid &&
+                  !CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft) &&
+                  !CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonRight) &&
+                  ready(target.pid);
+  if (dispatch) {
+    CGEventRef prior = CGEventCreate(nullptr);
+    CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
+    CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
+    for (CGEventRef event : {move, down, up}) {
+      CGEventSetFlags(event, 0);
+      CGEventPost(kCGHIDEventTap, event);
+    }
+    if (prior) {
+      CGPoint origin = CGEventGetLocation(prior);
+      CFRelease(prior);
+      CGPoint hit = target.point;
+      pid_t pid = target.pid;
+      // Some controls only handle window-server mouse events. Restore the
+      // pointer without sending another event, unless the user took over.
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        CGEventRef current = CGEventCreate(nullptr);
+        if (!current) return;
+        CGPoint point = CGEventGetLocation(current);
+        CFRelease(current);
+        if (CGPointEqualToPoint(point, hit) && ready(pid) && !NSEvent.pressedMouseButtons)
+          CGWarpMouseCursorPosition(origin);
+      });
+    }
+  }
+  if (move) CFRelease(move);
+  if (down) CFRelease(down);
+  if (up) CFRelease(up);
+  return dispatch;
+}
+
+static napi_value click(napi_env env, MLTarget *target) {
+  // Press on a row may invoke its default action instead of selecting it.
+  if ([target.role isEqual:@"AXRow"] || [target.role isEqual:@"AXStaticText"] ||
+      field(target.role)) return boolean(env, mouseClick(target));
+  CFArrayRef actions = nullptr;
+  AXError status = AXUIElementCopyActionNames(ax(target.element), &actions);
+  NSArray *names = CFBridgingRelease(actions);
+  if (status == kAXErrorSuccess && [names containsObject:(__bridge NSString *)kAXPressAction]) {
+    // AXPress can complete in the app before the reply reaches the caller.
+    // Give the action longer than a lookup, then observe instead of replaying.
+    AXUIElementSetMessagingTimeout(ax(target.element), .45f);
+    if (!ready(target.pid)) return boolean(env, false);
+    AXError pressed = AXUIElementPerformAction(ax(target.element), kAXPressAction);
+    return pressed == kAXErrorSuccess ? boolean(env, true) : string(env, @"unverified");
+  }
+  if (status != kAXErrorSuccess && status != kAXErrorNotImplemented &&
+      status != kAXErrorActionUnsupported) return boolean(env, false);
+  return boolean(env, mouseClick(target));
+}
+
+static bool scroll(MLTarget *target, NSString *value) {
+  NSScanner *scanner = [NSScanner scannerWithString:value];
+  scanner.charactersToBeSkipped = nil;
+  int amount = 0;
+  if (![scanner scanInt:&amount] || !scanner.isAtEnd || !amount || amount < -2000 || amount > 2000) return false;
+  CGEventRef event = CGEventCreateScrollWheelEvent2(nullptr, kCGScrollEventUnitPixel, 1, amount, 0, 0);
+  if (!event) return false;
+  CGEventSetLocation(event, target.point);
+  CGEventSetFlags(event, 0);
+  bool dispatch = ready(target.pid);
+  if (dispatch) CGEventPostToPid(target.pid, event);
+  CFRelease(event);
+  return dispatch;
+}
+
+static bool keyboard(MLTarget *target, CGKeyCode key, const UniChar *text = nullptr, size_t length = 0) {
+  id application = CFBridgingRelease(AXUIElementCreateApplication(target.pid));
+  if (!application) return false;
+  AXUIElementSetMessagingTimeout(ax(application), .08f);
+  if (!sameElement(readAttribute(application, kAXFocusedUIElementAttribute), target.element)) return false;
+  CGEventRef down = CGEventCreateKeyboardEvent(nullptr, key, true);
+  CGEventRef up = CGEventCreateKeyboardEvent(nullptr, key, false);
+  if (text && down && up) {
+    CGEventKeyboardSetUnicodeString(down, length, text);
+    CGEventKeyboardSetUnicodeString(up, length, text);
+  }
+  return postPair(target.pid, down, up);
+}
+
+static bool typeText(MLTarget *target, NSString *value) {
+  // Direct AXValue assignment and keyboard input are distinct capabilities.
+  // A browser may support ordinary typing while refusing setValue via AX.
+  if (!field(target.role) || !value.length ||
+      [value rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound ||
+      [value rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound ||
+      [readAttribute(target.element, CFSTR("AXEditable")) isEqual:@NO]) return false;
+  // Send literal text, leaving the user's clipboard untouched.
+  for (NSUInteger offset = 0; offset < value.length;) {
+    UniChar buffer[20];
+    NSUInteger size = MIN(20u, value.length - offset);
+    [value getCharacters:buffer range:NSMakeRange(offset, size)];
+    if (CFStringIsSurrogateHighCharacter(buffer[size - 1])) --size;
+    if (!size || !keyboard(target, 0, buffer, size)) return false;
+    offset += size;
+  }
+  return true;
+}
+
+static napi_value perform(napi_env env, napi_callback_info info) {
+  @autoreleasepool {
+    MLTarget *old = pending;
+    pending = nil;
+    napi_value args[4];
+    size_t count = 4;
+    CGPoint point;
+    if (!old || old.secure || napi_get_cb_info(env, info, &count, args, nullptr, nullptr) != napi_ok ||
+        count != 4 || !coordinates(env, args + 1, point) || !CGPointEqualToPoint(point, old.point) ||
+        !AXIsProcessTrusted() || !CGPreflightPostEventAccess()) return boolean(env, false);
+    NSString *kind = argument(env, args[0]);
+    NSString *value = argument(env, args[3]);
+    MLTarget *live = hitTest(point, [kind isEqual:@"type"] || [kind isEqual:@"key"]);
+    if (!kind || !value || live.secure) return boolean(env, false);
+    // Only pre-dispatch mismatches are retryable. Once an event might have
+    // been delivered the caller must not replay it on an uncertain result.
+    if (!live || live.pid != old.pid || live.focused != old.focused ||
+        ![live.window isEqual:old.window] || ![live.role isEqual:old.role] ||
+        ![live.name isEqual:old.name]) return string(env, @"changed");
+    if (old.partialAX || live.partialAX) {
+      if (![old.partialAX isEqual:live.partialAX]) return string(env, @"changed");
+      if ([kind isEqual:@"click"]) return boolean(env, !value.length && mouseClick(live));
+      return boolean(env, [kind isEqual:@"scroll"] && scroll(live, value));
+    }
+    if (!sameElement(live.element, old.element)) return string(env, @"changed");
+    if ([kind isEqual:@"click"]) return !value.length ? click(env, live) : boolean(env, false);
+    if ([kind isEqual:@"scroll"]) return boolean(env, scroll(live, value));
+    if (!live.focused) return boolean(env, false);
+    if ([kind isEqual:@"type"]) return boolean(env, typeText(live, value));
+    if ([kind isEqual:@"key"]) {
+      NSNumber *key = @{@"enter":@36, @"tab":@48, @"down":@125, @"up":@126}[value];
+      return boolean(env, key && keyboard(live, key.unsignedShortValue));
+    }
+    return boolean(env, false);
+  }
+}
+
+// Sample only during planning and external activation, when Maliang emits no
+// events. Do not compare counters across our own shortcuts or user approvals.
+static napi_value inputCount(napi_env env, napi_callback_info) {
+  uint32_t count = 0;
+  for (CGEventType type : {kCGEventKeyDown, kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown})
+    count += CGEventSourceCounterForEventType(kCGEventSourceStateHIDSystemState, type);
+  return integer(env, static_cast<int32_t>(count));
+}
+
+// Ask Launch Services which apps handle HTTPS. This does not open a URL.
+static bool browser(NSRunningApplication *app) {
+  if (!app || app.terminated || app.processIdentifier == getpid() || !app.bundleURL) return false;
+  NSURL *url = [NSURL URLWithString:@"https://localhost/"];
+  NSString *path = app.bundleURL.URLByResolvingSymlinksInPath.path;
+  for (NSURL *candidate in [NSWorkspace.sharedWorkspace URLsForApplicationsToOpenURL:url]) {
+    if ([candidate.URLByResolvingSymlinksInPath.path isEqual:path]) return true;
+  }
+  return false;
+}
+
+static napi_value isBrowser(napi_env env, napi_callback_info) {
+  @autoreleasepool { return boolean(env, browser(foreground())); }
+}
+
+// Launch Services sends this HTTPS search to the verified browser. The host
+// builds the URL from a known provider and the user's literal query.
+static napi_value openSearch(napi_env env, napi_callback_info info) {
+  @autoreleasepool {
+    pending = nil;
+    napi_value args[2];
+    size_t count = 2;
+    int32_t pid = 0;
+    if (napi_get_cb_info(env, info, &count, args, nullptr, nullptr) != napi_ok || count != 2 ||
+        napi_get_value_int32(env, args[0], &pid) != napi_ok || pid <= 0) return boolean(env, false);
+    NSString *address = argument(env, args[1]);
+    NSURL *url = address ? [NSURL URLWithString:address] : nil;
+    NSRunningApplication *active = foreground();
+    if (![url.scheme isEqual:@"https"] || !url.host.length || url.user || url.password || url.port ||
+        active.processIdentifier != pid || !browser(active) || foreground().processIdentifier != pid)
+      return boolean(env, false);
+    [NSWorkspace.sharedWorkspace openURLs:@[url] withApplicationAtURL:active.bundleURL
+      configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:nil];
+    return boolean(env, true);
+  }
+}
+
+// Only browser navigation is available here. Never emit a system shortcut,
+// paste clipboard contents, or forward a model-generated key combination.
+static napi_value shortcut(napi_env env, napi_callback_info info) {
+  @autoreleasepool {
+    pending = nil;
+    napi_value args[2];
+    size_t count = 2;
+    int32_t pid = 0;
+    if (napi_get_cb_info(env, info, &count, args, nullptr, nullptr) != napi_ok || count != 2 ||
+        napi_get_value_int32(env, args[0], &pid) != napi_ok || pid <= 0 ||
+        !AXIsProcessTrusted() || !CGPreflightPostEventAccess()) return boolean(env, false);
+    NSString *value = argument(env, args[1]);
+    NSNumber *key = value ? @{@"cmd+l":@37, @"cmd+t":@17, @"cmd+f":@3}[value] : nil;
+    NSRunningApplication *active = foreground();
+    if (!key || active.processIdentifier != pid || !browser(active)) return boolean(env, false);
+    id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    if (!app) return boolean(env, false);
+    AXUIElementSetMessagingTimeout(ax(app), .06f);
+    id focused = readAttribute(app, kAXFocusedUIElementAttribute);
+    if (ownedBy(focused, pid)) {
+      AXUIElementSetMessagingTimeout(ax(focused), .04f);
+      if ([textAttribute(focused, kAXRoleAttribute) isEqual:@"AXSecureTextField"] ||
+          [textAttribute(focused, kAXSubroleAttribute) isEqual:@"AXSecureTextField"]) return boolean(env, false);
+    }
+    CGEventRef down = CGEventCreateKeyboardEvent(nullptr, key.unsignedShortValue, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(nullptr, key.unsignedShortValue, false);
+    bool sent = down && up && ready(pid);
+    if (sent) {
+      for (CGEventRef event : {down, up}) {
+        CGEventSetFlags(event, kCGEventFlagMaskCommand);
+        CGEventPostToPid(pid, event);
+      }
+    }
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    return boolean(env, sent);
+  }
+}
+
+// Supply the actual focus location for keyboard planning. Never read the
+// content of the field. Input still goes through inspect and perform.
+static napi_value focusedField(napi_env env, napi_callback_info) {
+  @autoreleasepool {
+    napi_value result;
+    napi_get_null(env, &result);
+    pid_t pid = foreground().processIdentifier;
+    if (pid <= 0 || pid == getpid() || !AXIsProcessTrusted()) return result;
+    id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    if (!app) return result;
+    AXUIElementSetMessagingTimeout(ax(app), .06f);
+    id element = readAttribute(app, kAXFocusedUIElementAttribute);
+    if (!ownedBy(element, pid)) return result;
+    AXUIElementSetMessagingTimeout(ax(element), .04f);
+    bool failed = false;
+    NSString *role = textAttribute(element, kAXRoleAttribute, &failed);
+    NSString *subrole = textAttribute(element, kAXSubroleAttribute, &failed);
+    if (failed || !field(role) || [subrole isEqual:@"AXSecureTextField"] ||
+        [readAttribute(element, kAXEnabledAttribute, &failed) isEqual:@NO] || failed) return result;
+    CGRect rect;
+    if (!decodeFrame(readAttribute(element, kAXPositionAttribute), readAttribute(element, kAXSizeAttribute), rect) ||
+        foreground().processIdentifier != pid) return result;
+    napi_create_object(env, &result);
+    napi_set_named_property(env, result, "x", integer(env, (int32_t)CGRectGetMidX(rect)));
+    napi_set_named_property(env, result, "y", integer(env, (int32_t)CGRectGetMidY(rect)));
+    napi_set_named_property(env, result, "role", string(env, [subrole isEqual:@"AXSearchField"] ? subrole : role));
+    return result;
+  }
+}
+
+static NSRunningApplication *lastExternal;
+static id activationObserver;
+
+static void remember(NSRunningApplication *app) {
+  if (app.processIdentifier > 0 && app.processIdentifier != getpid()) lastExternal = app;
+}
+
+static napi_value previous(napi_env env, napi_callback_info) {
+  @autoreleasepool {
+    remember(foreground());
+    return integer(env, lastExternal.terminated ? 0 : lastExternal.processIdentifier);
+  }
+}
+
+static void cleanup(void *) {
+  @autoreleasepool {
+    if (activationObserver) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:activationObserver];
+    activationObserver = nil;
+    lastExternal = nil;
+    pending = nil;
+    lastWindow = nil;
+  }
+}
+} // namespace
+
+NAPI_MODULE_INIT() {
+  @autoreleasepool {
+    remember(foreground());
+    activationObserver = [NSWorkspace.sharedWorkspace.notificationCenter
+      addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil
+      queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *notice) {
+        remember(notice.userInfo[NSWorkspaceApplicationKey]);
+      }];
+    napi_add_env_cleanup_hook(env, cleanup, nullptr);
+    const napi_property_descriptor methods[] = {
+      {"front", nullptr, front, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"frontName", nullptr, frontName, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"frontPath", nullptr, frontPath, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"applications", nullptr, applications, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"inputCount", nullptr, inputCount, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"isBrowser", nullptr, isBrowser, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"openSearch", nullptr, openSearch, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"shortcut", nullptr, shortcut, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"focusedField", nullptr, focusedField, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"previous", nullptr, previous, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"restore", nullptr, restore, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"inspect", nullptr, inspect, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"windowAt", nullptr, windowAt, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"find", nullptr, findControls, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"perform", nullptr, perform, nullptr, nullptr, nullptr, napi_default, nullptr}
+    };
+    napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods);
+    return exports;
+  }
+}

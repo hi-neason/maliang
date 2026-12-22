@@ -43,7 +43,7 @@ export function validateConfig(config: ModelConfig): ModelConfig {
   return { baseUrl, model, apiKey: config.apiKey.trim() }
 }
 
-function parseMark(value: unknown): Mark {
+export function parseMark(value: unknown): Mark {
   const mark = value as Mark
   const { type, x1, y1, x2, y2, style, weight, effect } = mark ?? {}
   const mask = mark && isMask(mark)
@@ -76,10 +76,11 @@ function statusError(status: number): AppError {
   return new AppError('http', status)
 }
 
-type Transport = (url: string, options: RequestInit) => Promise<Response>
+export type Transport = (url: string, options: RequestInit) => Promise<Response>
 
-async function request(
-  config: ModelConfig, system: string, prompt: string, imageUrl: string, signal: AbortSignal, transport: Transport
+export async function request(
+  config: ModelConfig, system: string, prompt: string, imageUrl: string, signal: AbortSignal, transport: Transport,
+  detailUrl?: string
 ): Promise<string> {
   const { baseUrl, model, apiKey } = validateConfig(config)
   const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : baseUrl + '/chat/completions'
@@ -101,7 +102,8 @@ async function request(
           { role: 'system', content: system },
           { role: 'user', content: [
             { type: 'text', text: prompt },
-            { type: 'image_url', image_url: { url: imageUrl } }
+            { type: 'image_url', image_url: { url: imageUrl } },
+            ...(detailUrl ? [{ type: 'image_url', image_url: { url: detailUrl } }] : [])
           ] }
         ]
       })

@@ -104,6 +104,24 @@
     "绿"
   ],
   "appearance": "标注与效果",
+  "permissions": {
+    "title": "权限",
+    "heading": "马良在什么时候需要你确认？",
+    "always": {
+      "label": "每步确认",
+      "description": "打开应用、网页搜索、点击、滚动、按键和输入文字前都先询问你。"
+    },
+    "smart": {
+      "label": "智能确认（默认）",
+      "description": "自动浏览和填写草稿。发送、删除或拿不准操作后果时，先询问你。"
+    },
+    "full": {
+      "label": "完全访问",
+      "description": "跳过操作确认，发送消息、删除内容也会直接执行。"
+    },
+    "warning": "误操作可能无法撤销，请在执行期间留意屏幕。",
+    "limits": "所有模式都遵循 macOS 系统权限并保留安全检查。遇到多个匹配目标时，仍由你选择。按 Esc 可随时停止。"
+  },
   "weight": "笔触粗细",
   "weights": {
     "fine": "纤细",
@@ -138,5 +156,68 @@
   "sampleDetail": "截止日期",
   "sampleContact": "联系人",
   "maskWarning": "首次识别会向模型发送未遮挡的屏幕。遮挡位置固定，分享前请检查。",
-  "styleHint": "可在指令中单独指定颜色、笔触和动效。"
+  "styleHint": "可在指令中单独指定颜色、笔触和动效。",
+  "computer": {
+    "prompt": "回车执行",
+    "run": "执行任务（回车或 ⌘↵）",
+    "annotate": "标注（Shift + 回车）",
+    "hint": "回车执行任务，模型会查看屏幕。应用内操作需要辅助功能权限。Esc 停止，Shift+回车仅标注。",
+    "chooseTwo": "标出的两个目标中，你指的是哪一个？",
+    "chooseMany": "你指的是标出的哪一个目标？",
+    "choose": "选择目标",
+    "answer": "输入编号、左边、右边或选项名称，按回车选择",
+    "readingChoice": "正在理解你的选择，也可以直接点选上方选项…",
+    "invalidChoice": "没能确定目标，请输入编号或点击选项。",
+    "stop": "停止",
+    "approve": "允许这一步",
+    "step": "步骤",
+    "secondLook": "AI 复核结果",
+    "uncertain": "图标待核实",
+    "identified": "AI 识别图标",
+    "review": "请核对目标和即将执行的操作。",
+    "phases": {
+      "planning": "正在判断下一步",
+      "webSearch": "正在新标签页中搜索",
+      "searchApps": "正在搜索本机应用",
+      "opening": "正在打开应用",
+      "choosing": "选择目标",
+      "observing": "正在查看屏幕",
+      "identifying": "正在识别图标",
+      "preview": "下一步操作",
+      "confirm": "等待确认",
+      "executing": "正在执行",
+      "checking": "正在检查结果"
+    },
+    "actions": {
+      "click": "点击",
+      "scroll": "滚动",
+      "type": "输入",
+      "key": "按键",
+      "open_app": "打开应用",
+      "web_search": "网页搜索",
+      "shortcut": "使用快捷键"
+    },
+    "scrollUp": "向上",
+    "scrollDown": "向下",
+    "access": "请为马良开启辅助功能权限，退出并重新打开应用。",
+    "unavailable": "暂时无法操作桌面，请检查 Xcode 命令行工具并重启马良。",
+    "ambiguousApp": "找到多个同名应用，请先手动打开目标应用。",
+    "opened": "{app} 已在前台。",
+    "chooseApp": "要打开哪个应用？",
+    "appNotFound": "没找到与该名称匹配的本机应用，请核对应用名或先将它切到前台。",
+    "launchFailed": "未能确认目标应用已切到前台，已停止后续操作。",
+    "foreignTarget": "重新观察后仍无法确定目标位置，未对该目标执行操作。",
+    "focus": "请先切换到目标应用，再按 ⌘ ⇧ M 唤起马良。",
+    "stale": "操作目标或窗口已变化。请检查当前画面后重新开始。",
+    "denied": "遇到受保护的输入框或不支持的操作，任务已停止。",
+    "failed": "无法确认操作结果，请先检查当前画面，避免重复执行。",
+    "unverified": "应用未确认操作结果，请先查看实际结果再决定是否重试。",
+    "limit": "已达到步骤或时间上限，任务已停止，请查看当前结果。",
+    "stopped": "任务已停止，已完成的操作仍然生效。",
+    "timeout": "确认已超时，未执行待确认的操作。",
+    "duplicate": "未检测到进展，已停止以避免重复操作。",
+    "masked": "操作目标被隐私遮挡覆盖，请调整遮挡范围或更换目标。",
+    "invalid": "模型返回的操作格式或坐标无效，已停止后续操作。",
+    "noStop": "无法注册全局 Esc 停止键，请检查快捷键冲突。"
+  }
 }

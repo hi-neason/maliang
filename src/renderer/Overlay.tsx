@@ -1,5 +1,5 @@
-import { useEffect, useId, useState, type ReactNode } from 'react'
-import { isMask, type Drawing, type DrawingStyle, type StrokeWeight } from '../shared'
+import { useEffect, useId, useState, type CSSProperties, type ReactNode } from 'react'
+import { isMask, type AgentCursor, type Drawing, type DrawingStyle, type StrokeWeight, type TargetPoint } from '../shared'
 import { maskBounds } from '../masking'
 import { colors, Shape } from './strokes'
 import { layoutLabel, project } from './geometry'
@@ -49,7 +49,69 @@ function Caption({ label, style, color, weight }: {
   </g>
 }
 
-export function Scene({ marks, style, weight, effect, animate = [], size }: Drawing & { size: Size }) {
+// Keep numbers beside the target so the original icon or label stays visible.
+function ChoicePins({ targets, size }: { targets: TargetPoint[]; size: Size }) {
+  const points = targets.map(({ x, y }) => ({ x: x * size.width / 1000, y: y * size.height / 1000 }))
+  const placed: TargetPoint[] = []
+  return <g style={{ filter: 'drop-shadow(0 2px 4px #07172480)' }}>
+    {points.map(({ x, y }, index) => {
+      const clamp = (v: number, max: number) => Math.max(16, Math.min(max - 16, v))
+      const offsets = [[32, -32], [-32, -32], [32, 32], [-32, 32], [0, -48], [0, 48], [56, 0], [-56, 0]]
+      const positions = offsets.map(([dx, dy]) => ({ x: clamp(x + dx, size.width), y: clamp(y + dy, size.height) }))
+      const pin = positions.find(p => [...points, ...placed].every(q => Math.hypot(p.x - q.x, p.y - q.y) > 31)) ?? positions[0]
+      placed.push(pin)
+      const angle = Math.atan2(pin.y - y, pin.x - x)
+      return <g key={index}>
+        <line x1={x + Math.cos(angle) * 16} y1={y + Math.sin(angle) * 16} x2={pin.x} y2={pin.y}
+          stroke="#133246" strokeWidth={4}/>
+        <line x1={x + Math.cos(angle) * 16} y1={y + Math.sin(angle) * 16} x2={pin.x} y2={pin.y}
+          stroke="#92f6ff" strokeWidth={2}/>
+        <circle cx={x} cy={y} r={16} fill="none" stroke="#092331" strokeWidth={4}/>
+        <circle cx={x} cy={y} r={16} fill="none" stroke="#92f6ff" strokeWidth={2}/>
+        <circle cx={pin.x} cy={pin.y} r={13} fill="#92f6ff" stroke="#0c2e40" strokeWidth={2}/>
+        <text x={pin.x} y={pin.y + 5} fontSize={14} fontWeight={750} fontFamily={family} textAnchor="middle" fill="#092331">
+          {index + 1}
+        </text>
+      </g>
+    })}
+  </g>
+}
+
+function AgentPointer({ cursor, size }: { cursor: AgentCursor; size: Size }) {
+  const id = useId()
+  const { phase, from } = cursor
+  const x = cursor.x * size.width / 1000
+  const y = cursor.y * size.height / 1000
+  const offset = {
+    '--cursor-x': (from.x * size.width / 1000 - x) + 'px',
+    '--cursor-y': (from.y * size.height / 1000 - y) + 'px'
+  } as CSSProperties
+  const amber = phase === 'confirm'
+  const accent = amber ? '#ffda71' : '#69f5ff'
+  // Mirror near the viewport edges while keeping the tip at the exact hit point.
+  const flip = `scale(${x > size.width - 30 ? -1 : 1} ${y > size.height - 30 ? -1 : 1})`
+  const arrow = 'M0 0 L22 11 Q24 12 21 13 L13 15 L9 23 Q8 25 7 22 Z'
+  return <g transform={`translate(${x} ${y})`} pointerEvents="none">
+    <g data-agent-cursor={phase} style={offset}>
+      <defs>
+        <linearGradient id={id} x1="15%" y1="0%" x2="75%" y2="95%">
+          <stop stopColor={accent}/>
+          <stop offset="1" stopColor={amber ? '#ff842b' : '#5855e8'}/>
+        </linearGradient>
+      </defs>
+      {phase !== 'move' && <g className={phase === 'click' ? 'cursor-pulse' : undefined} fill="none">
+        <circle r={14} stroke="#102134" strokeWidth={3.5} opacity=".65"/>
+        <circle r={14} stroke={accent} strokeWidth={2}/>
+      </g>}
+      <g transform={flip} strokeLinejoin="round" style={{ filter: 'drop-shadow(0 2px 2px #07152570)' }}>
+        <path d={arrow} stroke="#101d42" strokeWidth={4}/>
+        <path d={arrow} fill={`url(#${id})`} stroke="white" strokeWidth={2}/>
+      </g>
+    </g>
+  </g>
+}
+
+export function Scene({ marks, style, weight, effect, animate = [], targets, cursor, size }: Drawing & { size: Size }) {
   const id = useId()
   const [context] = useState(() => {
     const ctx = document.createElement('canvas').getContext('2d')!
@@ -116,6 +178,8 @@ export function Scene({ marks, style, weight, effect, animate = [], size }: Draw
     </>}
     {shapes}
     {labels}
+    {targets && <ChoicePins targets={targets} size={size}/>}
+    {cursor && <AgentPointer key={cursor.sequence} cursor={cursor} size={size}/>}
     {masks.length > 0 && <>
       <defs>
         <pattern id={id + '-pixels'} patternUnits="userSpaceOnUse" width={56} height={56}>

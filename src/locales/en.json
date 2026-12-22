@@ -103,6 +103,24 @@
     "green"
   ],
   "appearance": "Appearance",
+  "permissions": {
+    "title": "Permissions",
+    "heading": "When should Maliang ask before acting?",
+    "always": {
+      "label": "Ask every time",
+      "description": "Approve each app launch, web search, click, scroll, keystroke and text entry."
+    },
+    "smart": {
+      "label": "Smart approval (default)",
+      "description": "Navigate and draft automatically. Ask before sending, deleting or taking an uncertain action."
+    },
+    "full": {
+      "label": "Full access",
+      "description": "Skip step approvals, including when sending messages or deleting content."
+    },
+    "warning": "A mistake could be irreversible. Stay with the task.",
+    "limits": "All modes keep macOS permissions and safety checks in place. If several targets match, you still choose one. Press Esc to stop."
+  },
   "weight": "Weight",
   "weights": {
     "fine": "Fine",
@@ -137,5 +155,68 @@
   "sampleDetail": "Due date",
   "sampleContact": "Contact",
   "maskWarning": "The model sees the original screen first. Check coverage before sharing.",
-  "styleHint": "You can also specify colors, pens and effects in your prompt."
+  "styleHint": "You can also specify colors, pens and effects in your prompt.",
+  "computer": {
+    "prompt": "↵ Run",
+    "run": "Run task (Enter or ⌘↵)",
+    "annotate": "Annotate (Shift+Enter)",
+    "hint": "Enter runs a task. The model sees the screen. In-app input requires Accessibility. Esc stops. Shift+Enter annotates.",
+    "chooseTwo": "Which of the two marked targets do you mean?",
+    "chooseMany": "Which marked target do you mean?",
+    "choose": "Select target",
+    "answer": "Type a number, left, right or an option name and press Enter",
+    "readingChoice": "Checking your answer… You can still click an option.",
+    "invalidChoice": "No clear match. Enter a number or click an option.",
+    "stop": "Stop",
+    "approve": "Allow this step",
+    "step": "Step",
+    "secondLook": "AI review found",
+    "uncertain": "Icon uncertain",
+    "identified": "AI icon match",
+    "review": "Check the target and action before continuing.",
+    "phases": {
+      "planning": "Planning the next step",
+      "webSearch": "Searching in a new tab",
+      "searchApps": "Searching installed apps",
+      "opening": "Opening application",
+      "choosing": "Choose a target",
+      "observing": "Reading screen",
+      "identifying": "Identifying icon",
+      "preview": "Next action",
+      "confirm": "Approval needed",
+      "executing": "Taking action",
+      "checking": "Checking result"
+    },
+    "actions": {
+      "click": "Click",
+      "scroll": "Scroll",
+      "type": "Type",
+      "key": "Press key",
+      "open_app": "Open app",
+      "web_search": "Search the web",
+      "shortcut": "Use shortcut"
+    },
+    "scrollUp": "Up",
+    "scrollDown": "Down",
+    "access": "Allow Accessibility for Maliang, then quit and reopen it.",
+    "unavailable": "Desktop control unavailable. Check Xcode Command Line Tools and restart Maliang.",
+    "ambiguousApp": "Multiple applications match. Open the intended app manually first.",
+    "opened": "{app} is in the foreground.",
+    "chooseApp": "Which application should I open?",
+    "appNotFound": "No installed app matched that name. Check the app name or bring it to the foreground.",
+    "launchFailed": "Could not verify that the requested app came to the foreground. No further input was sent.",
+    "foreignTarget": "Could not locate a reliable target after checking the current screen. No input was sent to that target.",
+    "focus": "Focus the target app, then press ⌘ ⇧ M to open Maliang.",
+    "stale": "The target or window changed. Check the screen and start again.",
+    "denied": "Stopped at a protected field or unsupported action.",
+    "failed": "Could not verify the action. Check the screen before trying again.",
+    "unverified": "The app did not confirm the action. Check the result before retrying.",
+    "limit": "Task stopped at the step or time limit. Check the current result.",
+    "stopped": "Task stopped. Completed actions remain in effect.",
+    "timeout": "Approval expired. The pending action was not performed.",
+    "duplicate": "No progress detected. Stopped to avoid repeating the action.",
+    "masked": "A privacy mask covers the target. Choose another target or adjust the mask.",
+    "invalid": "The model returned an invalid task step. No further input was sent.",
+    "noStop": "Could not reserve Esc to stop tasks globally. Check shortcut conflicts."
+  }
 }
