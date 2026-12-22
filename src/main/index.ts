@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { choiceIndex, needsInterpretation } from './computer/choices'
-import { getDriver } from './computer/driver'
+import { getDriver, supportsComputer } from './computer/driver'
+import { windowsFocus } from './computer/windows'
 import { runComputerTask, TaskError } from './computer/runner'
 import type { Step } from './computer/planner'
 import { defaultAppearance, isMask, promptOverhang, type Action, type AgentCursor, type LabelGap, type Mark, type Preferences, type PanelState, type TaskStatus, type TargetPoint, type View } from '../shared'
@@ -19,6 +20,7 @@ import { AppError, errorMessage } from './errors'
 // Respect the OS proxy for remote providers. Keep the renderer offline.
 const transport = (url: string, init: RequestInit) => net.fetch(url, init)
 const mac = process.platform === 'darwin'
+let focusOwner: ReturnType<typeof windowsFocus> | undefined
 let panel: BrowserWindow
 let overlay: BrowserWindow
 let tray: Tray
@@ -38,7 +40,7 @@ let quitting = false
 let saving = false
 let initialized = false
 const state: PanelState = {
-  computerAvailable: mac && parseInt(process.getSystemVersion(), 10) >= 14, accessibility: false,
+  computerAvailable: supportsComputer(process.platform, process.getSystemVersion()), accessibility: false,
   view: 'settings', busy: false, count: 0, revision: 0, canUndo: false, canRedo: false,
   message: '', shortcut: '', clearShortcut: '', permission: false,
   config: { baseUrl: 'https://api.openai.com/v1', model: '', ...defaultAppearance, language: 'en', approvalMode: 'smart', configured: false, hasKey: false }
@@ -62,10 +64,11 @@ function draw(visible = marks, animate: number[] = [], targets?: TargetPoint[], 
   overlay.webContents.send('marks', { marks: visible, labelGaps, style, weight, effect, animate, targets, cursor })
 }
 
-function displayMarks(animate?: number[]) {
-  if (marks.length) overlay.setBounds(target.bounds)
-  draw(marks, animate)
-  if (marks.length) overlay.showInactive()
+function displayMarks(animate?: number[], extra: Mark[] = []) {
+  const visible = [...marks, ...extra]
+  if (visible.length) overlay.setBounds(target.bounds)
+  draw(visible, animate)
+  if (visible.length) overlay.showInactive()
   else overlay.hide()
 }
 
@@ -110,7 +113,10 @@ async function loadWindow(win: BrowserWindow, kind: 'panel' | 'overlay') {
 }
 
 const atPointer = () => screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
-function show(view: View, focus = true, points: TargetPoint[] = []) {
+function show(view: View, focus = true, points: TargetPoint[] = [], avoid: Mark[] = []) {
+  // A completed task can leave a different app in front. Snapshot it even
+  // when showing the prompt without taking focus, before its next activation.
+  if (focus || view === 'prompt' || view === 'toolbar') focusOwner?.remember()
   state.view = view
   const area = target.workArea
   const inset = view === 'prompt' ? promptOverhang : 0
@@ -125,15 +131,24 @@ function show(view: View, focus = true, points: TargetPoint[] = []) {
   const top = position ? position.y : area.y + Math.round((area.height - height) * anchor) - inset
   let x = Math.max(area.x, Math.min(left, area.x + area.width - w))
   let y = Math.max(area.y, Math.min(top, area.y + area.height - h))
-  if (points.length > 1) {
+  if (points.length > 1 || avoid.length) {
     // Keep the question and number badges from covering one another.
     const locations = [0.5, 0.03, 0.97].flatMap(u => [0.96, 0.04, 0.5].map(v => ({
       x: area.x + Math.round((area.width - w) * u), y: area.y + Math.round((area.height - h) * v)
     })))
-    const free = locations.find(loc => points.every(point => {
+    const free = [{ x, y }, ...locations].find(loc => points.every(point => {
       const px = target.bounds.x + point.x * target.bounds.width / 1000
       const py = target.bounds.y + point.y * target.bounds.height / 1000
       return px < loc.x - 64 || px > loc.x + w + 64 || py < loc.y - 64 || py > loc.y + h + 64
+    }) && avoid.every(mark => {
+      const b = target.bounds
+      const left = b.x + Math.min(mark.x1, mark.x2) * b.width / 1000
+      const right = b.x + Math.max(mark.x1, mark.x2) * b.width / 1000
+      const top = b.y + Math.min(mark.y1, mark.y2) * b.height / 1000
+      const bottom = b.y + Math.max(mark.y1, mark.y2) * b.height / 1000
+      const marginX = mark.label ? 325 : 18
+      const marginY = mark.label ? 80 : 36
+      return right < loc.x - marginX || left > loc.x + w + marginX || bottom < loc.y - marginY || top > loc.y + h + marginY
     }))
     if (free) { x = free.x; y = free.y }
   }
@@ -360,6 +375,7 @@ async function runTask(text: string) {
   }
   let sequence = 0
   const hideControls = () => {
+    focusOwner?.restore()
     panel.hide()
     if (masks.length) draw(masks)
     else overlay.hide()
@@ -379,6 +395,8 @@ async function runTask(text: string) {
     show('task', status.phase === 'confirm', point ? [point] : [])
   }
   let animate: number[] = []
+  let evidence: Mark[] = []
+  let overflow: Mark[] = []
   try {
     const stop = () => { if (pending === request) cancelRequest() }
     if (!globalShortcut.register('Escape', stop)) throw new TaskError('noStop')
@@ -413,27 +431,38 @@ async function runTask(text: string) {
     })
     if (signal.aborted) return
     if (result.kind === 'done') {
-      if (marks.length + result.marks.length > 32) throw new AppError('markLimit')
-      if (result.marks.length) animate = recordMarks([...marks, ...result.marks])
+      evidence = result.marks
+      evidence.forEach((mark, i) => {
+        if (result.gaps[i]?.length) captionGaps.set(mark, result.gaps[i])
+      })
+      // Keep the 32 editable slots and all privacy masks intact. Excess
+      // evidence remains visible until the next redraw, without mutating history.
+      const available = 32 - marks.length
+      overflow = evidence.slice(available)
+      if (available) animate = recordMarks([...marks, ...evidence.slice(0, available)])
+      animate.push(...overflow.map((_, i) => marks.length + i))
       state.revision++
       state.completed = true
     }
     state.message = result.summary
   } catch (error) {
     if (signal.aborted) return
-    state.accessibility = error instanceof TaskError && error.code === 'access'
+    state.accessibility = mac && error instanceof TaskError && error.code === 'access'
     state.permission = error instanceof PermissionError
-    state.message = error instanceof TaskError ? computer[error.code]
-      : error instanceof AppError && error.key === 'invalidResult' ? computer.invalid
+    if (error instanceof TaskError) {
+      const prefix = error.action ? computer.blockedAction
+        .replace('{step}', String(error.action.number)).replace('{action}', computer.actions[error.action.kind]) : ''
+      state.message = prefix + (!mac && error.code === 'unavailable' ? computer.windowsUnavailable : computer[error.code])
+    } else state.message = error instanceof AppError && error.key === 'invalidResult' ? computer.invalid
       : error instanceof AppError ? errorMessage(error, language, 'annotation') : computer.failed
   } finally {
     if (pending === request) {
       request.abort()
       pending = undefined
       state.task = undefined
-      displayMarks(animate)
+      displayMarks(animate, overflow)
       // Leave a successfully activated application in front.
-      show('prompt', !state.completed)
+      show('prompt', !state.completed, [], evidence)
     }
   }
 }
@@ -557,6 +586,14 @@ async function start() {
   target = atPointer()
   panel = createWindow(false)
   overlay = createWindow(true)
+  if (process.platform === 'win32' && state.computerAvailable) {
+    try {
+      focusOwner = windowsFocus(panel)
+    } catch {
+      state.computerAvailable = false
+      state.message = messages[state.config.language].computer.windowsUnavailable
+    }
+  }
   wire()
   shortcuts()
   await Promise.all([loadWindow(panel, 'panel'), loadWindow(overlay, 'overlay')])
@@ -567,7 +604,7 @@ async function start() {
     app.dock.setIcon(nativeImage.createFromPath(join(app.getAppPath(), 'resources', 'icon.png')))
   }
   // Observe external app activation before the user summons the prompt.
-  if (state.computerAvailable && process.env.ELECTRON_RENDERER_URL && systemPreferences.isTrustedAccessibilityClient(false)) {
+  if (mac && state.computerAvailable && process.env.ELECTRON_RENDERER_URL && systemPreferences.isTrustedAccessibilityClient(false)) {
     void getDriver().catch(() => {})
   }
   initialized = true

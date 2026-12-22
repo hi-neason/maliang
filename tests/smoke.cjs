@@ -133,7 +133,7 @@ async function test() {
   const settings = () => process.platform === 'darwin' ? tray.emit('click') : run('window.maliang.action("settings")')
   await settings()
   await visible('.settings')
-  if (process.platform === 'darwin' && parseInt(process.getSystemVersion(), 10) >= 14) {
+  if (process.platform === 'win32' || (process.platform === 'darwin' && parseInt(process.getSystemVersion(), 10) >= 14)) {
     await click('.settings-switch button:nth-child(3)')
     assert(await run('document.querySelector(".approval-modes input[value=smart]").checked'))
     await click('.approval-modes input[value=full]')

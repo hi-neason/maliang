@@ -9,7 +9,7 @@ const run = () => annotate(config, 'Mark the date', image, new AbortController()
 const reply = (content: string) => Response.json({ choices: [{ message: { content } }] })
 const flash = { ...config, baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-v4-flash' }
 
-test('only official DeepSeek V4 Flash annotations and edits use fast JSON mode and the longer deadline', async t => {
+test('only structured requests on official DeepSeek V4 Flash use fast JSON mode and the longer deadline', async t => {
   const timeout = t.mock.method(AbortSignal, 'timeout', () => new AbortController().signal)
   const signal = new AbortController().signal
   const check = (fast: boolean, output: unknown = { marks: [] }): Transport => async (_, init) => {

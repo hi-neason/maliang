@@ -103,14 +103,14 @@ function isDeepSeekFlash(config: ModelConfig) {
 
 export async function request(
   config: ModelConfig, system: string, prompt: string, imageUrl: string, signal: AbortSignal, transport: Transport,
-  { detailUrl, annotation }: { detailUrl?: string; annotation?: boolean } = {}
+  { detailUrl, structured }: { detailUrl?: string; structured?: boolean } = {}
 ): Promise<string> {
   const { baseUrl, model, apiKey } = validateConfig(config)
   const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : baseUrl + '/chat/completions'
   // DeepSeek can send headers immediately, then spend over a minute reasoning
-  // about a full screen. Use its low-latency mode only for interactive marks.
-  const flashAnnotation = annotation && isDeepSeekFlash(config)
-  const timeout = AbortSignal.timeout(flashAnnotation ? 120_000 : 60_000)
+  // about a full screen. Use its low-latency mode only for structured screen interactions.
+  const flashJSON = structured && isDeepSeekFlash(config)
+  const timeout = AbortSignal.timeout(flashJSON ? 120_000 : 60_000)
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (apiKey) headers.Authorization = 'Bearer ' + apiKey
   let raw = ''
@@ -124,7 +124,7 @@ export async function request(
       headers,
       body: JSON.stringify({
         model, stream: false,
-        ...(flashAnnotation && { thinking: { type: 'disabled' }, temperature: 0, response_format: { type: 'json_object' } }),
+        ...(flashJSON && { thinking: { type: 'disabled' }, temperature: 0, response_format: { type: 'json_object' } }),
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: [
@@ -306,7 +306,7 @@ export async function annotate(
   const lines = Array.from(prompt.normalize('NFKC').matchAll(/第\s*(\d+)\s*行|\bline\s*#?\s*(\d+)\b/gi), m => Number(m[1] ?? m[2]))
   const system = closeUp ? focusPrompt : ids ? captionsPrompt :
     (current.length ? editPrompt : systemPrompt) + (lines.length ? '\n' + linePrompt : '')
-  const content = await request(config, system, input, imageUrl, signal, transport, { annotation: true })
+  const content = await request(config, system, input, imageUrl, signal, transport, { structured: true })
   // Keep legacy array/fenced responses for providers without JSON mode.
   const strict = !!ids || isDeepSeekFlash(config)
   let result: unknown

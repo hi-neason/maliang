@@ -1,9 +1,9 @@
 <p align="center"><img src="resources/icon.png" width="84" alt=""></p>
 <h1 align="center">Maliang · 马良</h1>
-<p align="center"><strong>Give your Mac a task. Pick the right target on screen.</strong></p>
+<p align="center"><strong>Give your computer a task. Pick the right target on screen.</strong></p>
 <p align="center">English · <a href="README.zh-CN.md">简体中文</a> · <a href="#quick-start">Quick start</a> · <a href="#computer-use">Computer Use</a> · <a href="#privacy-and-masking">Privacy</a> · <a href="LICENSE">MIT</a></p>
 
-Maliang is an open-source desktop assistant for Mac. Describe a goal in your own words, such as “Find where I can change notification settings in DingTalk,” and press **Return**. A vision model reads the screen and decides what to do next. When similar controls could match, Maliang numbers them on screen and waits for your choice.
+Maliang is an open-source desktop assistant for Windows and macOS. Describe a goal in your own words, such as “Find where I can change notification settings in DingTalk,” and press **Return**. A vision model reads the screen and decides what to do next. When similar controls could match, Maliang numbers them on screen and waits for your choice.
 
 For annotations alone, press **Shift Return** or click the pen. Marks appear on a transparent overlay that lets clicks pass through. Clearing them leaves the underlying document untouched.
 
@@ -12,11 +12,14 @@ For annotations alone, press **Shift Return** or click the pen. Marks appear on 
 *Illustration using sample data.* Try a follow-up like **“Move the arrow to the blocked item and leave the date circled.”**
 
 > [!IMPORTANT]
-> Computer Use sends a screenshot of the **entire selected display** to your configured model even when you only ask to open an app. A task can send several screenshots. The first image is unmasked, even if you ask for a mosaic. Use a trusted endpoint and [review the privacy limits](#privacy-and-masking) before starting.
+> When Computer Use consults the model, it sends a screenshot of the **entire selected display**. A task can send several screenshots. The first image is unmasked, even if you ask for a mosaic. Use a trusted endpoint and [review the privacy limits](#privacy-and-masking) before starting.
 
 ## Quick start
 
-Maliang runs from source. Computer Use requires macOS 14 or later, Xcode Command Line Tools and a full Node.js distribution with headers. Windows supports annotations only and has yet to be verified on a Windows machine.
+Maliang runs from source and selects its desktop driver at runtime. Annotations work independently of the driver.
+
+- **Windows 10 (1703+) and Windows 11** use Windows PowerShell 5.1, .NET Framework and UI Automation. No administrator rights or OCR service are required. Enterprise policies restricting PowerShell or dynamic compilation may prevent desktop control.
+- **macOS 14+** requires Xcode Command Line Tools and a full Node.js distribution with headers.
 
 Install [Node.js](https://nodejs.org/) 22.12 or newer and Git. If you use nvm, run `nvm install` inside the repository to use the version in [`.nvmrc`](.nvmrc).
 
@@ -41,7 +44,7 @@ Open **Settings → Vision model**. Choose a model that accepts images and can l
 
 1. Click **Test connection**. This sends a built-in color sample, keeping your desktop private. It checks image recognition, not coordinate accuracy.
 2. Click **Save and start**. In **System Settings → Privacy & Security** on macOS, manually allow Maliang under **Screen & System Audio Recording** and **Accessibility**, then quit and reopen the app. Annotation alone needs only screen recording access.
-3. On a non-sensitive test page, press **⌘ ⇧ M**, type “Scroll to the FAQ, open the first question and underline the answer” and press **Return**. Press **Esc** anywhere to stop. On Windows, press **Ctrl Shift M**, type “Underline the page title in red” and press **Enter** to annotate.
+3. On a non-sensitive test page, press **Ctrl Shift M** (Windows) or **⌘ ⇧ M** (Mac), type “Scroll to the FAQ, open the first question and underline the answer” and press **Return**. Press **Esc** anywhere to stop. Use **Shift Enter** for annotations only.
 
 Click the brush beside the prompt to reopen Settings. On macOS, you can also use **⌘ ,**, the menu bar brush, or **Dock → Maliang → Model and style**. The language selector previews English and Simplified Chinese. Save to keep your choice. The initial language follows the system, falling back to English. Instructions work in either language.
 
@@ -50,22 +53,27 @@ Click the brush beside the prompt to reopen Settings. On macOS, you can also use
 | Action | macOS 14+ | Windows |
 | --- | --- | --- |
 | Show or collapse the prompt | ⌘ ⇧ M | Ctrl Shift M |
-| Run a task | Return, ⌘ Return or the arrow button | Unavailable |
-| Annotate only | Shift Return or the pen button | Enter |
-| Stop a running task | Esc anywhere or Stop | Unavailable |
+| Run a task | Return, ⌘ Return or the arrow button | Enter, Ctrl Enter or the arrow button |
+| Annotate only | Shift Return or the pen button | Shift Enter or the pen button |
+| Stop a running task | Esc anywhere or Stop | Esc anywhere or Stop |
 | Collapse the idle prompt | Esc or × | Esc or × |
 | Clear all marks and stop a pending request | ⌘ ⇧ K | Ctrl Shift K |
 
-**Experimental. Stay with the task.** The model can misjudge targets and consequences. Never use this feature for secrets, real financial transactions or irreversible actions. On first use, Maliang compiles an Objective-C++ Node-API module locally. No app registration is required.
+**Experimental. Stay with the task.** The model can misjudge targets and consequences. Never use this feature for secrets, real financial transactions or irreversible actions. On macOS, Maliang compiles an Objective-C++ module on first use. Windows loads a C# driver in a separate process for each task and stops it on completion or cancellation.
 
 ### How tasks run
 
-You can describe the outcome without memorizing commands or listing clicks. The model uses your request and the current screenshot to choose one step at a time. It can activate an app, click, scroll, type in a focused field, press a key or ask you to choose a target. It checks the screen again to continue, report completion or explain what blocked it. You can ask it to mark the final result.
+You can describe the outcome without memorizing commands or listing clicks. The model uses your request and the current screenshot to choose one step at a time. It can activate an app, click, scroll, type in a focused field, press a key or ask you to choose a target. It checks the screen again to continue, report completion or explain what blocked it.
 
-- **Switching apps.** The task panel shows the search term, app icon and name. Maliang matches installed apps locally and checks the foreground process and path after launch. You choose between multiple matches. The full app list stays on your Mac.
-- **Web search.** Name Baidu, Bing, Google or DuckDuckGo and include your search terms. Maliang can open results in a new tab in the active browser using a literal query from your request. It can also focus the address bar, open a tab or use Find.
-- **Virtual pointer.** A pointer on the overlay travels to the target. It turns amber for approval and pulses when a click is issued. Supported buttons use the macOS Accessibility press action. Controls that require mouse events can briefly move the system pointer. Maliang attempts to restore its position if you have not taken over.
-- **Locating controls.** Maliang uses macOS Accessibility information when available to refine proposed clicks and verify targets locally. When a control has no usable accessibility information, visual targeting is limited to the verified foreground window.
+**Successful tasks automatically mark their results.** By default, Maliang draws a green rectangle around text or search results, or a circle around a small icon or toggle, with a short caption alongside it. You can explicitly request other styles such as underlining. For a launch-only task, Maliang verifies the foreground app locally and labels its window outline. If the window is on another display or its bounds are unavailable, a caption identifies the foreground app. Blocked, failed and cancelled tasks add no completion marks. Undo removes annotations without reversing desktop actions. Marks beyond the 32 editable slots remain visible until the next redraw.
+
+- **Switching apps.** The task panel shows the search term, app icon and name. Maliang matches installed apps locally and checks the foreground process and path after launch. You choose between multiple matches. The full app list stays local. Windows checks [known install locations](src/main/computer/windows.ts) for common apps. For other apps, bring the window to the foreground before starting.
+- **Opening the browser.** Try “Open the browser and search for deepseek.” Maliang matches the system default browser against known applications. For a simple request to open a recognized app, you can start without switching windows or sending a screenshot to the model.
+- **Web search.** Without a named provider, Maliang uses the browser address bar. Name Baidu, Bing, Google or DuckDuckGo to open results in a new tab in the active browser using a literal query from your request. Maliang can also open a tab or use Find.
+- **Waiting for results.** After Enter in a browser or opening a search results tab, Maliang checks the page body locally for up to about 10 seconds. If the model reports a blocker and new content has appeared, Maliang checks a fresh screenshot in read-only mode without resubmitting the search.
+- **Windows Notepad.** In modern Notepad, Maliang checks the foreground process, keyboard focus and write access. For recognized requests such as “Create a file named demo.txt on the desktop”, it uses Ctrl+T and verifies a new empty editor before typing, so an open tab with the same filename stays untouched. Creating a file or explicitly requesting a save allows Ctrl+S in the verified editor. Smart approval asks first. The folder and filename are set through Save As.
+- **Virtual pointer.** A pointer on the overlay travels to the target. It turns amber for approval and pulses when a click is issued. Supported buttons use macOS Accessibility or Windows UI Automation directly. Other clicks and scrolling may move the system pointer. Avoid using the keyboard and mouse while the task is running.
+- **Locating controls.** Maliang uses Windows UI Automation or macOS Accessibility to refine clicks and verify targets locally. Unverifiable controls or focus changes can stop the task. Windows secure desktops and elevated windows are outside the scope of ordinary desktop control.
 
 ### Choose a target or approve a step
 
@@ -85,7 +93,7 @@ Each task uses one display for up to **12 input steps or 4 minutes**. Maliang su
 
 ## Annotate and revise
 
-Open the prompt on the target display or drag it there by the six dots before your first request. Send each annotation with **Shift Return** or the pen on Mac, or **Enter** on other platforms. Try these instructions in sequence on a checklist like the one above.
+Open the prompt on the target display or drag it there by the six dots before your first request. Send each annotation with **Shift Enter** or the pen button. Use **Enter** in annotation-only mode. Try these instructions in sequence on a checklist like the one above.
 
 | Goal | Instruction |
 | --- | --- |
@@ -140,6 +148,7 @@ Maliang uses Electron, React, TypeScript and SVG. [Capture](src/main/capture.ts)
 | `npm run typecheck` | Check TypeScript types. |
 | `npm test` | Run geometry, pen rendering and model protocol tests. |
 | `npm run test:desktop` | Run the Electron smoke test with a simulated screen, temporary configuration and local model stub. Quit the development instance first. |
+| `npm run test:windows` | Exercise real clicks, typing, scrolling, password protection and cancellation in a separate Windows fixture. Leave the mouse and keyboard idle. |
 | `npm run build` | Type-check and compile to `out/`. This does not produce an installer. |
 
 ## License

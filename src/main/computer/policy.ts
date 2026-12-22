@@ -5,12 +5,15 @@ import type { Target } from './driver'
 
 export type Assessment = { name: string; risk: Step['risk']; confidence: number }
 export const iconThreshold = .92
-export type Verdict = 'allow' | 'confirm' | 'deny'
+export type Denial = 'secureField' | 'readOnlyField' | 'restrictedApp' | 'protectedControl' | 'protectedText' | 'fieldNotFocused' |
+  'notEditable' | 'nonLiteralText' | 'unsupportedText' | 'notepadOnly' | 'saveNotRequested' | 'newFileRequired' |
+  'newTabRequired'
+export type Verdict = 'allow' | 'confirm' | Denial
 
 // The local preference changes approval prompts only. It cannot authorize
 // a blocked target, choose between candidates or override dispatch checks.
 export function applyApprovalMode(mode: ApprovalMode, verdict: Verdict): Verdict {
-  if (verdict === 'deny') return 'deny'
+  if (verdict !== 'allow' && verdict !== 'confirm') return verdict
   if (mode === 'always') return 'confirm'
   if (mode === 'full') return 'allow'
   return verdict
@@ -39,16 +42,50 @@ export function restrictedApp(app: string) {
   return !app.trim() || matches(normalize(app), terms.restrictedApps)
 }
 
+// A request to create a named text file implies saving the new document.
+// It never authorizes saving an existing document with a matching tab title.
+const noSave = /(?:不|勿|别|禁止|无需|不要)\s*(?:保存|另存)|\b(?:not|never|don't|without)\s+sav/
+
+export function requestsNewTextFile(goal: string) {
+  const request = normalize(goal)
+  if (noSave.test(request)) return false
+  const prefix = /^(?:请\s*)?(?:帮我\s*)?(?:在桌面上?\s*)?(?:(?:新建|创建)\s*(?:一[个份])?|写一[个份])\s*/.exec(request)
+    ?? /^(?:please )?(?:create|write) (?:a (?:new )?(?:file (?:called |named )?)?)?/.exec(request)
+  return !!prefix && /^["“「']?[\p{L}\p{N}_-][\p{L}\p{N}_. -]{0,100}\.txt(?=$|[”」"'\s,，。；;、])/u.test(request.slice(prefix[0].length))
+}
+
+function isNotepadEditor(target: Target) {
+  return process.platform === 'win32' && normalize(target.app) === 'notepad' && target.role === 'AXTextArea'
+}
+
 // The planner can request a stricter decision but cannot grant itself permission.
 // Check the reported action against independent evidence for this control.
 export function assess(goal: string, step: Step, target: Target, icon?: Assessment): Verdict {
   const context = normalize([step.target, step.purpose, target.name, icon?.name].join(' '))
-  if (target.secure || restrictedApp(target.app) ||
-      matches(context, terms.protected)) return 'deny'
-  if ((step.kind === 'type' || step.kind === 'key') && !target.focused) return 'deny'
-  if (step.kind === 'type' && (!step.value.trim() || !goal.includes(step.value) ||
-      /[\p{Cc}\p{Zl}\p{Zp}]/u.test(step.value) || matches(normalize(goal), terms.protected) ||
-      (!isEditor(target.role) && target.role !== 'AXComboBox'))) return 'deny'
+  if (target.secure) return 'secureField'
+  if (restrictedApp(target.app)) return 'restrictedApp'
+  if (matches(context, terms.protected)) return 'protectedControl'
+  if (step.kind === 'type' && target.readOnly) return 'readOnlyField'
+  if ((step.kind === 'type' || step.kind === 'key') && !target.focused) return 'fieldNotFocused'
+  if (step.kind === 'key' && (step.value === 'ctrl+s' || step.value === 'ctrl+t')) {
+    if (!isNotepadEditor(target)) return 'notepadOnly'
+    const create = requestsNewTextFile(goal)
+    if (step.value === 'ctrl+t') {
+      if (!create) return 'newFileRequired'
+      return step.risk === 'routine' ? 'allow' : 'confirm'
+    }
+    if (create) return target.newDocument ? 'confirm' : 'newTabRequired'
+    const request = normalize(goal)
+    if (!/(保存|另存|\bsave\b)/.test(request) || noSave.test(request)) return 'saveNotRequested'
+    return 'confirm'
+  }
+  if (step.kind === 'type') {
+    if (matches(normalize(goal), terms.protected)) return 'protectedText'
+    if (!isEditor(target.role) && target.role !== 'AXComboBox') return 'notEditable'
+    if (!step.value.trim() || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(step.value)) return 'unsupportedText'
+    if (!goal.includes(step.value)) return 'nonLiteralText'
+    if (isNotepadEditor(target) && requestsNewTextFile(goal) && !target.newDocument) return 'newTabRequired'
+  }
 
   if (target.role === 'WindowPoint') return 'confirm'
   if (step.risk !== 'routine' || matches(context, terms.sensitive) ||

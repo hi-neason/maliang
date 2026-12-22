@@ -140,6 +140,35 @@ static napi_value frontPath(napi_env env, napi_callback_info) {
   }
 }
 
+// Quartz lists visible windows front to back, in the same top-left logical
+// coordinate system used for desktop input. Do not read window titles.
+static napi_value frontBounds(napi_env env, napi_callback_info) {
+  @autoreleasepool {
+    napi_value result;
+    napi_get_null(env, &result);
+    pid_t pid = foreground().processIdentifier;
+    if (pid <= 0 || pid == getpid()) return result;
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    for (NSDictionary *entry in windows) {
+      if ([entry[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid ||
+          [entry[(__bridge NSString *)kCGWindowLayer] intValue] != kCGNormalWindowLevel ||
+          [entry[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) continue;
+      NSDictionary *bounds = entry[(__bridge NSString *)kCGWindowBounds];
+      CGRect frame;
+      if (!bounds || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &frame) ||
+          frame.size.width < 32 || frame.size.height < 32) continue;
+      napi_create_object(env, &result);
+      napi_set_named_property(env, result, "x", integer(env, frame.origin.x));
+      napi_set_named_property(env, result, "y", integer(env, frame.origin.y));
+      napi_set_named_property(env, result, "width", integer(env, frame.size.width));
+      napi_set_named_property(env, result, "height", integer(env, frame.size.height));
+      break;
+    }
+    return result;
+  }
+}
+
 // Only enumerate application bundles in standard installation directories.
 // Localized names stay in the main process and are never sent to the planner.
 static napi_value applications(napi_env env, napi_callback_info) {
@@ -889,6 +918,7 @@ NAPI_MODULE_INIT() {
       {"front", nullptr, front, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"frontName", nullptr, frontName, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"frontPath", nullptr, frontPath, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"frontBounds", nullptr, frontBounds, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"applications", nullptr, applications, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"inputCount", nullptr, inputCount, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"isBrowser", nullptr, isBrowser, nullptr, nullptr, nullptr, napi_default, nullptr},

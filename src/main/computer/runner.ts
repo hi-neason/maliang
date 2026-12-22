@@ -3,18 +3,22 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { isMask, type Mark, type Preferences, type TaskStatus } from '../../shared'
 import { messages } from '../../i18n'
 import { maskBounds } from '../../masking'
+import { AppError } from '../errors'
+import { screenEvidence, windowEvidence } from './evidence'
+import { browserBody, hasNewDetail, pixelChanges } from './navigation'
 import { captureImage, encodeFrame } from '../capture'
 import type { Transport } from '../vision'
 import { getDriver, type Driver } from './driver'
 import { searchURL } from './web'
 import { matchingControls } from './choices'
-import { activateApplication, resolveApplication, searchName } from './launch'
-import { identify, interpretChoice, plan, type ActionStep, type Step } from './planner'
-import { applyApprovalMode, assess, hasLabel, iconThreshold, isEditor, restrictedApp, type Assessment } from './policy'
+import { activateApplication, requestedLaunch, resolveApplication, searchName, withDefaultBrowser } from './launch'
+import { identify, interpretChoice, InvalidCompletion, plan, UnsupportedKey, type ActionStep, type Decision, type OpenApp, type Step } from './planner'
+import { applyApprovalMode, assess, hasLabel, iconThreshold, isEditor, requestsNewTextFile, restrictedApp, type Assessment, type Denial } from './policy'
 
 export class TaskError extends Error {
-  constructor(readonly code: 'focus' | 'unavailable' | 'stale' | 'denied' | 'failed' | 'limit' |
-    'timeout' | 'duplicate' | 'unverified' | 'masked' | 'noStop' | 'ambiguousApp' | 'appNotFound' | 'launchFailed' | 'access' | 'foreignTarget') {
+  constructor(readonly code: Denial | 'unsupportedKey' | 'selectAllUnsupported' | 'focus' | 'unavailable' | 'stale' | 'interrupted' | 'failed' | 'limit' |
+    'timeout' | 'duplicate' | 'unverified' | 'masked' | 'noStop' | 'ambiguousApp' | 'appNotFound' | 'launchFailed' | 'access' | 'foreignTarget',
+    readonly action?: { number: number; kind: Step['kind'] }) {
     super(code)
   }
 }
@@ -51,13 +55,7 @@ function patch(image: NativeImage, step: Step, w: number, h: number) {
 
 // Compare both the icon and its wider context. Ignore small JPEG differences.
 function changes(a: NativeImage, b: NativeImage, width: number, height: number) {
-  const left = a.resize({ width, height }).toBitmap()
-  const right = b.resize({ width, height }).toBitmap()
-  let count = 0
-  for (let i = 0; i < left.length; i += 4) {
-    if (Math.abs(left[i] - right[i]) + Math.abs(left[i+1] - right[i+1]) + Math.abs(left[i+2] - right[i+2]) > 72) count++
-  }
-  return count
+  return pixelChanges(a.resize({ width, height }).toBitmap(), b.resize({ width, height }).toBitmap())
 }
 
 function difference(a: NativeImage, b: NativeImage, step: Step) {
@@ -68,7 +66,8 @@ function difference(a: NativeImage, b: NativeImage, step: Step) {
 }
 
 const runtime = {
-  getDriver, captureImage, trusted: () => systemPreferences.isTrustedAccessibilityClient(false),
+  getDriver, captureImage, trusted: () => process.platform === 'win32' || systemPreferences.isTrustedAccessibilityClient(false),
+  defaultBrowser: () => desktop.getApplicationInfoForProtocol('https://localhost/').then(info => info.path).catch(() => ''),
   appIcon: (path: string) => desktop.getFileIcon(path).then(icon => icon.toDataURL()).catch(() => undefined),
   open: (path: string) => shell.openPath(path)
 }
@@ -77,41 +76,48 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
   const { config, goal, display, marks, signal, transport, hide, present, confirm, choose } = options
   const t = messages[config.language].computer
   const masks = marks.filter(isMask)
+  const newTextFile = process.platform === 'win32' && requestsNewTextFile(goal)
   const history: ActionStep[] = []
   const bounds = display.bounds
+  // Keep only the step number and action kind. Never echo proposed text,
+  // control names, credentials or paths in a policy error.
+  function blocked(reason: Denial, step: Step) {
+    return new TaskError(reason, { number: history.length + 1, kind: step.kind })
+  }
   const pause = (ms: number) => delay(ms, undefined, { signal })
   const initial: TaskStatus = { phase: 'observing', step: 1, limit, purpose: goal, target: '', app: '', value: '' }
   present(initial)
-  const driver = await host.getDriver().catch(() => { throw new TaskError('unavailable') })
+  const driver = await host.getDriver(signal).catch(() => { throw new TaskError('unavailable') })
   signal.throwIfAborted()
-  let pid = driver.front() || driver.previous()
+  let pid = await driver.front() || await driver.previous()
   if (!pid) {
     // The adapter may have loaded only after Maliang received keyboard focus.
     hide()
     await pause(75)
-    pid = driver.front() || driver.previous()
+    pid = await driver.front() || await driver.previous()
   }
 
-  function checkFocus() {
+  async function checkFocus() {
     signal.throwIfAborted()
-    if (driver.front() !== pid) throw new TaskError('stale')
+    if (await driver.front() !== pid) throw new TaskError('stale')
   }
 
   async function uncover() {
     signal.throwIfAborted()
     hide()
-    if (pid && !driver.front() && driver.previous() === pid) driver.restore(pid)
+    if (pid && !(await driver.front()) && await driver.previous() === pid) await driver.restore(pid)
     // Let the compositor remove our windows. Wait longer only for activation.
     await pause(55)
-    for (let i = 0; pid && !driver.front() && i < 20; i++) await pause(45)
-    checkFocus()
+    for (let i = 0; pid && !(await driver.front()) && i < 20; i++) await pause(45)
+    await checkFocus()
   }
 
   async function observe() {
-    checkFocus()
-    if (restrictedApp(driver.frontName())) throw new TaskError('denied')
+    await checkFocus()
+    if (!pid && process.platform === 'win32') throw new TaskError('focus')
+    if (restrictedApp(await driver.frontName())) throw new TaskError('restrictedApp')
     const image = await host.captureImage(display, masks, 1600)
-    checkFocus()
+    await checkFocus()
     return image
   }
 
@@ -119,6 +125,41 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     if (applyApprovalMode(config.approvalMode, 'allow') !== 'confirm') return
     await confirm({ ...status, phase: 'confirm' })
     await uncover()
+  }
+
+  // A changed address bar and two identical blank frames are not a result.
+  // Poll locally, stopping early once a changed, nonempty body settles.
+  async function navigationFrame(before: NativeImage) {
+    const deadline = performance.now() + 10_000
+    await pause(500)
+    await uncover()
+    const hands = await driver.inputCount()
+    const window = await driver.frontBounds()
+    const original = browserBody(before, window, bounds)
+    let next = await observe()
+    let previous = browserBody(next, window, bounds)
+    for (let wait = 240; performance.now() < deadline; wait = Math.min(wait + 180, 1000)) {
+      await pause(Math.min(wait, deadline - performance.now()))
+      next = await observe()
+      const body = browserBody(next, window, bounds)
+      if (hasNewDetail(original, body) && pixelChanges(previous, body) < 90) break
+      previous = body
+    }
+    if (await driver.inputCount() !== hands) verifyOnly = true
+    return next
+  }
+
+  // A previous page or a nonempty loading placeholder can also look stable.
+  // If results arrived during inference, discard the stale negative verdict.
+  async function updatedBody(before: NativeImage) {
+    const window = await driver.frontBounds()
+    const original = browserBody(before, window, bounds)
+    for (const wait of [0, 350, 650, 1000]) {
+      if (wait) await pause(wait)
+      const latest = await observe()
+      const body = browserBody(latest, window, bounds)
+      if (hasNewDetail(original, body)) return latest
+    }
   }
 
   function position(step: Step) {
@@ -131,8 +172,8 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     return { x: bounds.x + x, y: bounds.y + y }
   }
 
-  function focusedField() {
-    const field = driver.focusedField()
+  async function focusedField() {
+    const field = await driver.focusedField()
     if (!field) return
     const x = field.x - bounds.x
     const y = field.y - bounds.y
@@ -143,102 +184,171 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     return { x: Math.round(x * 1000 / bounds.width), y: Math.round(y * 1000 / bounds.height), role: field.role }
   }
 
-  await uncover()
-  let frame = await observe()
-  let feedback = pid ? undefined : 'No external app has focus yet. Activate the relevant application with open_app before input.'
+  let feedback: string | undefined
   let misses = 0
   let noEffect = false
   let verifyOnly = false
   let observation = initial
   let installed: ReturnType<Driver['applications']> | undefined
+  async function matchingApps(name: string) {
+    installed ??= withDefaultBrowser(await driver.applications(), await host.defaultBrowser())
+    return resolveApplication(name, installed)
+  }
+
+  async function launch(decision: OpenApp, current: TaskStatus, apps: ReturnType<typeof resolveApplication>) {
+    present({ ...current, phase: 'searchApps', app: decision.name, purpose: '' })
+    if (apps.length > 4) throw new TaskError('ambiguousApp')
+    if (!apps.length) {
+      if (++misses > 2) throw new TaskError('appNotFound')
+      feedback = JSON.stringify({ unavailableApp: decision.name, hint: 'Try another exact installed name or use visible controls.' })
+      return
+    }
+    let selected = apps[0]
+    if (apps.length > 1) {
+      const labels = apps.map(candidate => candidate.path)
+      const index = await options.chooseApp({ ...current, phase: 'choosing', purpose: t.chooseApp, choices: labels }, labels)
+      await uncover()
+      selected = apps[index]
+    }
+    if (!selected) throw new TaskError('appNotFound')
+    if (selected.names.some(restrictedApp)) throw new TaskError('restrictedApp')
+    const query = searchName(selected, decision.name, goal)
+    const alias = selected.aliases?.some(label => label.toLowerCase() === query.toLowerCase())
+    const displayName = alias ? query + ' → ' + selected.names[0] : query
+    async function opened() {
+      await uncover()
+      const frame = await driver.frontBounds()
+      await checkFocus()
+      if (await driver.frontPath() !== selected.path) throw new TaskError('stale')
+      const summary = t.opened.replace('{app}', () => displayName)
+      return { kind: 'done' as const, summary, marks: [windowEvidence(frame, bounds, summary)], gaps: [] }
+    }
+    const activation = alias ? JSON.stringify({ requestedApp: decision.name, activeApp: selected.names[0], matchedBy: 'declared alias' }) : undefined
+    if (await driver.frontPath() === selected.path) {
+      if (decision.finishOnActivation) return opened()
+      if (++misses > 1) throw new TaskError('duplicate')
+      feedback = activation ?? 'That application is already active. Inspect the screen and continue the goal.'
+      return
+    }
+    await approveTool({ ...current, kind: 'open_app', purpose: '', target: selected.names[0], value: selected.path })
+    const hands = await driver.inputCount()
+    const appIcon = await host.appIcon(selected.path)
+    const match = { ...current, app: query, target: selected.names[0], purpose: '', appIcon }
+    present({ ...match, phase: 'searchApps' })
+    await pause(360)
+    await checkFocus()
+    if (await driver.inputCount() !== hands) throw new TaskError('interrupted')
+    present({ ...match, phase: 'opening' })
+    const result = await activateApplication(driver, selected.path, signal, host.open)
+    if (typeof result !== 'number') throw new TaskError(result)
+    pid = result
+    history.push(decision)
+    noEffect = false
+    if (decision.finishOnActivation) return opened()
+    feedback = activation
+    misses = 0
+    observation = { ...current, phase: 'checking' }
+  }
+
+  await uncover()
+  const explicit = requestedLaunch(goal)
+  if (explicit) {
+    const matches = await matchingApps(explicit.name)
+    if (matches.length) {
+      const opened = await launch(explicit, initial, matches)
+      if (opened) return opened
+      await uncover()
+    } else if (!pid) throw new TaskError('appNotFound')
+  }
+  let frame = await observe()
+  let formatRetry = false
   while (true) {
-    checkFocus()
-    const app = pid ? driver.frontName() : ''
-    const browser = !!pid && driver.isBrowser()
-    const focus = pid ? focusedField() : undefined
+    await checkFocus()
+    const app = pid ? await driver.frontName() : ''
+    const browser = !!pid && await driver.isBrowser()
+    const focus = pid ? await focusedField() : undefined
     present({ ...observation, app, phase: observation.phase === 'observing' ? 'planning' : observation.phase })
-    const handsBeforePlan = driver.inputCount()
+    const handsBeforePlan = await driver.inputCount()
     const imageUrl = encodeFrame(frame, 80)
-    const decision = await plan(config, goal, imageUrl, marks, history, signal, transport, { app, feedback, browser, focusedField: focus })
-    checkFocus()
-    if (driver.inputCount() !== handsBeforePlan) throw new TaskError('stale')
+    let decision: Decision
+    try {
+      decision = await plan(config, goal, imageUrl, marks, history, signal, transport,
+        { app, feedback, browser, focusedField: focus, imageSize: frame.getSize(), ...(newTextFile && { newTextFile }) }, verifyOnly)
+    } catch (error) {
+      if (!(error instanceof AppError) || !['invalidResult', 'invalidReply'].includes(error.key)) throw error
+      if (error instanceof InvalidCompletion) verifyOnly = true
+      if (formatRetry) {
+        if (verifyOnly) throw new TaskError('unverified')
+        if (error instanceof UnsupportedKey) throw new TaskError(error.selectAll ? 'selectAllUnsupported' : 'unsupportedKey')
+        throw error
+      }
+      await checkFocus()
+      if (await driver.inputCount() !== handsBeforePlan) throw new TaskError('interrupted')
+      await uncover()
+      frame = await observe()
+      formatRetry = true
+      feedback = verifyOnly ? 'Verify the result again. Enclose the visible result with a rect or circle, all four numeric coordinates and a short descriptive label.'
+        : error instanceof UnsupportedKey ? 'Unsupported key. Nothing was sent. Use only a listed key or a visible control. Do not replace existing text.'
+        : 'No action was sent. Return one valid JSON decision with exactly the required fields and normalized numeric coordinates.'
+      continue
+    }
+    await checkFocus()
+    // A cursor movement during inference cancels further input. It need not
+    // invalidate a completed task if the same app still shows the same result.
+    const interrupted = await driver.inputCount() !== handsBeforePlan
+    if (interrupted && decision.kind !== 'done') throw new TaskError('interrupted')
     await uncover()
     if ('summary' in decision) {
+      const last = history.at(-1)
+      if (decision.kind === 'blocked' && browser && !verifyOnly &&
+          (last?.kind === 'web_search' || last?.kind === 'click' || (last?.kind === 'key' && last.value === 'enter'))) {
+        const updated = await updatedBody(frame)
+        if (await driver.inputCount() !== handsBeforePlan) throw new TaskError('interrupted')
+        if (updated) {
+          frame = updated
+          verifyOnly = true
+          noEffect = false
+          feedback = 'The browser content changed. Check this new screenshot for the requested result. Do not resubmit.'
+          continue
+        }
+      }
       if (decision.kind === 'done') {
         const latest = await observe()
         const changed = changes(frame, latest, 384, 240)
         if (changed > 450 || noEffect) {
+          if (interrupted) throw new TaskError('interrupted')
           if (++misses > 2) throw new TaskError(noEffect ? 'duplicate' : 'stale')
+          verifyOnly = true
           frame = latest
           if (changed > 450) noEffect = false
           feedback = noEffect ? 'No effect was observed. Do not claim success or repeat the action.'
             : 'The screen changed during planning. Verify the result on this frame.'
           continue
         }
+        const evidence = screenEvidence(latest, decision.marks, masks, bounds.height)
+        if (!evidence.marks.length) {
+          if (interrupted || formatRetry) throw new TaskError('masked')
+          verifyOnly = formatRetry = true
+          feedback = 'The proposed result overlaps a privacy mask. Mark only visible evidence outside masked regions.'
+          frame = latest
+          continue
+        }
+        return { ...decision, ...evidence }
       }
       return decision
     }
-    // A timed-out AXPress can have taken effect. Only a final observation
+    formatRetry = false
+    // An unacknowledged native press can have taken effect. Only a final observation
     // is permitted now, even in full access mode.
     if (verifyOnly) throw new TaskError('unverified')
     if (history.length >= limit) throw new TaskError('limit')
     const current = { ...initial, app, step: history.length + 1 }
     const last = history.at(-1)
     if (decision.kind === 'open_app') {
-      present({ ...current, phase: 'searchApps', app: decision.name, purpose: '' })
-      const apps = resolveApplication(decision.name, installed ??= driver.applications())
-      if (apps.length > 4) throw new TaskError('ambiguousApp')
-      if (!apps.length) {
-        if (++misses > 2) throw new TaskError('appNotFound')
-        feedback = JSON.stringify({ unavailableApp: decision.name, hint: 'Try another exact installed name or use visible controls.' })
-        await uncover()
-        frame = await observe()
-        continue
-      }
-      let selected = apps[0]
-      if (apps.length > 1) {
-        const labels = apps.map(candidate => candidate.path)
-        const index = await options.chooseApp({ ...current, phase: 'choosing', purpose: t.chooseApp, choices: labels }, labels)
-        await uncover()
-        selected = apps[index]
-      }
-      if (!selected || selected.names.some(restrictedApp)) throw new TaskError('denied')
-      const query = searchName(selected, decision.name, goal)
-      const alias = selected.aliases?.some(label => label.toLowerCase() === query.toLowerCase())
-      const displayName = alias ? query + ' → ' + selected.names[0] : query
-      const opened = { kind: 'done' as const, summary: t.opened.replace('{app}', () => displayName), marks: [] }
-      const activation = alias ? JSON.stringify({ requestedApp: decision.name, activeApp: selected.names[0], matchedBy: 'declared alias' }) : undefined
-      if (driver.frontPath() === selected.path) {
-        if (decision.finishOnActivation) return opened
-        if (++misses > 1) throw new TaskError('duplicate')
-        feedback = activation ?? 'That application is already active. Inspect the screen and continue the goal.'
-        await uncover()
-        frame = await observe()
-        continue
-      }
-      await approveTool({ ...current, kind: 'open_app', purpose: '', target: selected.names[0], value: selected.path })
-      const hands = driver.inputCount()
-      const appIcon = await host.appIcon(selected.path)
-      const match = { ...current, app: query, target: selected.names[0], purpose: '', appIcon }
-      present({ ...match, phase: 'searchApps' })
-      await pause(360)
-      checkFocus()
-      if (driver.inputCount() !== hands) throw new TaskError('stale')
-      present({ ...match, phase: 'opening' })
-      const result = await activateApplication(driver, selected.path, signal, host.open)
-      if (typeof result !== 'number') throw new TaskError(result)
-      pid = result
-      history.push(decision)
-      noEffect = false
-      if (decision.finishOnActivation) {
-        hide()
-        return opened
-      }
+      const opened = await launch(decision, current, await matchingApps(decision.name))
+      if (opened) return opened
       await uncover()
       frame = await observe()
-      feedback = activation
-      misses = 0
-      observation = { ...current, phase: 'checking' }
       continue
     }
 
@@ -260,20 +370,11 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
         continue
       }
       await approveTool({ ...current, kind: 'web_search', target: new URL(address).hostname, value: decision.query, purpose: '' })
-      if (!driver.openSearch(pid, address)) throw new TaskError('failed')
+      if (!(await driver.openSearch(pid, address))) throw new TaskError('failed')
       history.push(decision)
       misses = 0
       present({ ...current, phase: 'webSearch', target: new URL(address).hostname, value: decision.query, purpose: '' })
-      await pause(500)
-      await uncover()
-      let next = await observe()
-      for (const wait of [200, 320, 450, 600, 900, 1200]) {
-        await pause(wait)
-        const sample = await observe()
-        const stable = changes(next, sample, 192, 120) < 90 && changes(frame, sample, 384, 240) > 100
-        next = sample
-        if (stable) break
-      }
+      const next = await navigationFrame(frame)
       noEffect = changes(frame, next, 384, 240) < 12
       frame = next
       feedback = noEffect ? 'No visible result yet. Inspect this frame. Do not send the same search twice.' : undefined
@@ -284,7 +385,7 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     if (decision.kind === 'shortcut') {
       const repeated = last?.kind === 'shortcut' && last.value === decision.value
       if (browser && !repeated) await approveTool({ ...current, kind: 'shortcut', value: decision.value, purpose: decision.purpose })
-      if (!browser || repeated || !driver.shortcut(pid, decision.value)) {
+      if (!browser || repeated || !(await driver.shortcut(pid, decision.value))) {
         if (++misses > 2) throw new TaskError('duplicate')
         feedback = 'Browser shortcut unavailable or already attempted. Use a visible control instead.'
         frame = await observe()
@@ -294,7 +395,7 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
       misses = 0
       await pause(140)
       const next = await observe()
-      const effect = changes(frame, next, 384, 240) >= 12 || !!focusedField()
+      const effect = changes(frame, next, 384, 240) >= 12 || !!(await focusedField())
       noEffect = !effect
       feedback = effect ? undefined : 'Shortcut had no visible effect. Check the screen and try a different approach.'
       frame = next
@@ -303,16 +404,20 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     }
     let candidates: Step[] = []
     if (decision.kind === 'choose') candidates = decision.options
-    else if (decision.kind === 'click') candidates = matchingControls(decision, bounds, driver)
-    checkFocus()
+    else if (decision.kind === 'click') candidates = matchingControls(decision, bounds, await driver.find(decision.target))
+    await checkFocus()
     let step: Step
     if (candidates.length > 1) {
-      const originals = candidates.map(option => {
+      const originals = []
+      for (const option of candidates) {
         const point = position(option)
-        const target = driver.inspect(point.x, point.y)
-        if (target && assess(goal, option, target) === 'deny') throw new TaskError('denied')
-        return target
-      })
+        const target = await driver.inspect(point.x, point.y)
+        if (target) {
+          const verdict = assess(goal, option, target)
+          if (verdict !== 'allow' && verdict !== 'confirm') throw blocked(verdict, option)
+        }
+        originals.push(target)
+      }
       const question = decision.kind === 'choose' ? decision.question : candidates.length === 2 ? t.chooseTwo : t.chooseMany
       const choices = candidates.map(item => item.target)
       const index = await choose({ ...current, phase: 'choosing', purpose: question, choices }, candidates,
@@ -321,7 +426,7 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
       step = candidates[index]
       const original = originals[index]
       const point = position(step)
-      const live = driver.inspect(point.x, point.y)
+      const live = await driver.inspect(point.x, point.y)
       if (original && (!live || original.window !== live.window || original.role !== live.role ||
           original.pid !== live.pid || original.name !== live.name)) throw new TaskError('stale')
     } else {
@@ -331,8 +436,11 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
       step = exact && Math.hypot(exact.x - decision.x, exact.y - decision.y) < 45 ? exact : decision
     }
 
+    // Navigation can move the focused field. A new coordinate alone cannot
+    // justify resubmitting Enter while the browser is loading the result.
+    const browserEnter = browser && step.kind === 'key' && step.value === 'enter'
     if (last && 'x' in last && step.kind !== 'scroll' && last.kind === step.kind &&
-        last.value === step.value && Math.hypot(step.x - last.x, step.y - last.y) < 10) {
+        last.value === step.value && (browserEnter || Math.hypot(step.x - last.x, step.y - last.y) < 10)) {
       if (++misses > 1) throw new TaskError('duplicate')
       feedback = 'Repeated action was not dispatched. Verify the screen or try a different control.'
       frame = await observe()
@@ -340,12 +448,12 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     }
     const point = position(step)
     const keyboardTarget = step.kind === 'type' || step.kind === 'key'
-    const target = driver.inspect(point.x, point.y, keyboardTarget)
+    const target = await driver.inspect(point.x, point.y, keyboardTarget)
     if (!target || target.pid !== pid) {
       // No input happened. Ground a new plan in the actual owner and a fresh
       // frame, without authorizing an unverified click or reusing coordinates.
       if (++misses > 2) throw new TaskError('foreignTarget')
-      const owner = driver.windowAt(point.x, point.y)
+      const owner = await driver.windowAt(point.x, point.y)
       feedback = JSON.stringify({ rejected: step, owner: owner?.app, reason: owner && owner.pid !== pid
         ? 'Target belongs to another application. Use open_app to activate it if relevant.'
         : 'Could not verify the target. Try a different visible control or open_app.' })
@@ -354,12 +462,18 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
       continue
     }
     if (keyboardTarget && !target.secure && !target.focused) {
-      if (++misses > 2) throw new TaskError('focus')
+      if (++misses > 2) throw blocked('fieldNotFocused', step)
       feedback = 'No key was sent. The proposed point is not focused. Focus the field first or use its observed focus coordinates.'
       frame = await observe()
       continue
     }
-    if (assess(goal, step, target) === 'deny') throw new TaskError('denied')
+    const initialVerdict = assess(goal, step, target)
+    if (initialVerdict === 'newTabRequired' && !history.some(h => h.kind === 'key' && h.value === 'ctrl+t') && ++misses <= 1) {
+      feedback = 'No input was sent. A new file needs a new Notepad tab. Use kind "key", value "ctrl+t" at focusedField first.'
+      frame = await observe()
+      continue
+    }
+    if (initialVerdict !== 'allow' && initialVerdict !== 'confirm') throw blocked(initialVerdict, step)
     const status: TaskStatus = {
       ...current, phase: 'preview', kind: step.kind, value: step.value,
       target: target.role !== 'AXStaticText' && hasLabel(target.name) ? target.name : step.target, purpose: step.purpose
@@ -374,14 +488,14 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
       } catch {
         signal.throwIfAborted()
       }
-      checkFocus()
+      await checkFocus()
       status.iconReview = !icon || icon.confidence < iconThreshold || icon.risk === 'uncertain' ? 'uncertain' : 'identified'
       if (icon) status.iconName = icon.name
     }
 
-    const assessment = assess(goal, step, target, icon)
+    const assessment = icon ? assess(goal, step, target, icon) : initialVerdict
     const verdict = applyApprovalMode(config.approvalMode, assessment)
-    if (verdict === 'deny') throw new TaskError('denied')
+    if (verdict !== 'allow' && verdict !== 'confirm') throw blocked(verdict, step)
     if (verdict === 'confirm') {
       await confirm({ ...status, phase: 'confirm' }, step)
     } else {
@@ -402,8 +516,8 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     }
 
     // Native perform consumes and rechecks the inspected target exactly once.
-    checkFocus()
-    const dispatched = driver.perform(step.kind, point.x, point.y, step.value)
+    await checkFocus()
+    const dispatched = await driver.perform(step.kind, point.x, point.y, step.value)
     if (dispatched === 'changed') {
       if (++misses > 2 || verdict === 'confirm' || candidates.length > 1) throw new TaskError('stale')
       feedback = 'The control was redrawn. Nothing was sent. Locate the target again in the current frame.'
@@ -411,12 +525,22 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
       observation = current
       continue
     }
+    if (step.kind === 'key' && step.value === 'ctrl+t' && dispatched !== true) throw blocked('newTabRequired', step)
     if (!dispatched) throw new TaskError('failed')
     verifyOnly = dispatched === 'unverified'
     history.push(step)
     feedback = undefined
     misses = 0
     observation = { ...status, phase: 'checking' }
+
+    if (browserEnter && !verifyOnly) {
+      frame = await navigationFrame(before)
+      const progress = difference(before, frame, step)
+      if (progress.near < 8 && progress.page < 12) throw new TaskError('unverified')
+      noEffect = false
+      feedback = 'Enter was sent. Check the result. Do not submit again.'
+      continue
+    }
 
     if (step.kind === 'click') {
       present({ ...status, phase: 'executing' }, step)
@@ -446,7 +570,7 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
         break
       }
       if (step.kind === 'click' && !target.focused) {
-        const now = driver.inspect(point.x, point.y)
+        const now = await driver.inspect(point.x, point.y)
         if (now?.focused && now.window === target.window) {
           changed = true
           break

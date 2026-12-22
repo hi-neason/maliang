@@ -1,7 +1,30 @@
 import { setTimeout as delay } from 'node:timers/promises'
-import type { Application, Driver } from './driver'
+import type { Application, TaskDriver } from './driver'
+import type { OpenApp } from './planner'
 
 const normalize = (name: string) => name.normalize('NFKC').trim().toLowerCase()
+
+// Use the HTTPS association only to select an already verified application.
+// Its registered command and arguments must never be executed.
+export function withDefaultBrowser(apps: Application[], path: string, platform = process.platform) {
+  if (!path || (platform === 'win32' && !/\\(?:chrome|msedge|firefox)\.exe$/i.test(path))) return apps
+  const match = apps.find(app => platform === 'win32'
+    ? app.path.toLowerCase() === path.toLowerCase() : app.path === path)
+  if (!match) return apps
+  const aliases = ['浏览器', '默认浏览器', '系统默认浏览器', 'browser', 'web browser', 'default browser', 'default web browser']
+  return apps.map(app => app === match ? { ...app, aliases: [...app.aliases ?? [], ...aliases] } : app)
+}
+
+// An explicit app name can be resolved before a foreground window exists.
+// Only the name is consumed here. Additional work still needs a fresh observation.
+export function requestedLaunch(goal: string): OpenApp | undefined {
+  const command = /^(?:(?:请\s*)?(?:帮我\s*)?(?:打开|启动|切换到)\s*|(?:please\s+)?(?:open|launch|switch to)\s+(?:the\s+)?)(.+)$/iu.exec(goal.trim())
+  if (!command) return
+  const rest = command[1].trim().replace(/[。！？!.]+$/u, '')
+  const name = rest.split(/[,，、]|然后|并且?|搜索|搜一下|查找|\s+(?:and|then|to search)\s+/iu, 1)[0].trim()
+  if (!name || name.length > 100 || /[\\/:\p{Cc}\p{Cf}]/u.test(name)) return
+  return { kind: 'open_app', name, finishOnActivation: name === rest }
+}
 
 // A short name must be both a complete word in the installed name and
 // the last component of the app's identifier. Never launch a substring hit.
@@ -29,23 +52,24 @@ export function searchName(app: Application, requested: string, goal: string) {
   return mentioned.sort((a, b) => b.length - a.length)[0] ?? requested.replace(/\.app$/i, '')
 }
 
-// Only a resolved local bundle is passed to macOS. A launch request never
+// Only a resolved local application is passed to the OS. A launch request never
 // includes model-supplied arguments, URLs or a system-wide key sequence.
 export async function activateApplication(
-  driver: Pick<Driver, 'front' | 'frontPath' | 'inputCount'>,
+  driver: Pick<TaskDriver, 'front' | 'frontPath' | 'inputCount'>,
   path: string, signal: AbortSignal, open: (path: string) => Promise<string>
 ): Promise<number | 'stale' | 'launchFailed'> {
   signal.throwIfAborted()
-  const previous = driver.front()
-  const before = driver.inputCount()
+  const previous = await driver.front()
+  const before = await driver.inputCount()
+  signal.throwIfAborted()
   if (await open(path).catch(() => 'failed')) return 'launchFailed'
   const deadline = Date.now() + 12_000
   let candidate = 0
   while (Date.now() < deadline) {
     await delay(candidate ? 95 : 55, undefined, { signal })
-    if (driver.inputCount() !== before) return 'stale'
-    const pid = driver.front()
-    if (pid && driver.frontPath() === path) {
+    if (await driver.inputCount() !== before) return 'stale'
+    const pid = await driver.front()
+    if (pid && await driver.frontPath() === path) {
       if (candidate === pid) return pid
       candidate = pid
     } else {

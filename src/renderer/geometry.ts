@@ -77,8 +77,13 @@ export function layoutLabel(
   })
   const distance = (box: Rect) => Math.abs(box.x - midX)
   spaces.sort((a, b) => distance(a) - distance(b) || b.x - a.x)
+  // A maximized window leaves no room outside its outline. Put the
+  // completion caption just inside the title bar, clear of the border.
+  const windowCaption = mark.type === 'rect' && target.width > screen.width * .9 && target.height > screen.height * .9
+    ? [fit(midX, y + 8)] : []
   const candidates = [
     ...spaces,
+    ...windowCaption,
     fit(x + target.width + 9, midY), fit(x - width - 9, midY),
     fit(midX, y - height - 9), fit(midX, y + target.height + 9)
   ]

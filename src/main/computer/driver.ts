@@ -6,6 +6,7 @@ import { mkdir, readFile, rename, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { windowsDriver } from './windows'
 import type { Shortcut, Step } from './planner'
 
 export interface Target {
@@ -15,7 +16,10 @@ export interface Target {
   role: string
   name: string
   secure: boolean
+  readOnly?: boolean
   focused: boolean
+  /** Local attestation of a new, initially empty Notepad tab opened by this task. */
+  newDocument?: boolean
 }
 
 export type Application = { path: string; names: string[]; aliases?: string[]; id?: string }
@@ -24,6 +28,7 @@ export interface Driver {
   front(): number
   frontName(): string
   frontPath(): string
+  frontBounds(): Electron.Rectangle | null
   applications(): Application[]
   inputCount(): number
   isBrowser(): boolean
@@ -36,6 +41,19 @@ export interface Driver {
   windowAt(x: number, y: number): Pick<Target, 'pid' | 'app' | 'window'> | null
   inspect(x: number, y: number, keyboardTarget?: boolean): Target | null
   perform(kind: Step['kind'], x: number, y: number, value: string): boolean | 'changed' | 'unverified'
+}
+
+// Windows isolates UI Automation in a child process because an accessibility
+// provider can block indefinitely. The macOS addon remains synchronous.
+export type TaskDriver = {
+  [K in keyof Driver]: (...args: Parameters<Driver[K]>) => ReturnType<Driver[K]> | Promise<ReturnType<Driver[K]>>
+}
+
+export function supportsComputer(platform: NodeJS.Platform, version: string) {
+  const [major, , build] = version.split('.').map(Number)
+  if (platform === 'darwin') return major >= 14
+  // Per-monitor v2 DPI awareness is available from Windows 10 build 15063.
+  return platform === 'win32' && (major > 10 || (major === 10 && build >= 15063))
 }
 
 // Load the adapter into the main process so macOS checks Maliang's permissions.
@@ -69,7 +87,8 @@ async function load(): Promise<Driver> {
 }
 
 let cached: Promise<Driver> | undefined
-export function getDriver(): Promise<Driver> {
+export async function getDriver(signal?: AbortSignal): Promise<TaskDriver> {
+  if (process.platform === 'win32' && signal) return windowsDriver(signal)
   if (process.platform !== 'darwin') throw new Error('Unsupported platform')
   return cached ??= load().catch(error => {
     cached = undefined

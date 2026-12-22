@@ -9,8 +9,7 @@ const normalize = (text: string) => text.normalize('NFKC').toLowerCase().trim()
 
 // Use the model's proposed control label to query the live accessibility tree.
 // A partial traversal or an off-screen result cannot resolve ambiguity.
-export function matchingControls(step: Step, bounds: Rectangle, driver: Pick<Driver, 'find'>): Step[] {
-  const hits = driver.find(step.target)
+export function matchingControls(step: Step, bounds: Rectangle, hits: ReturnType<Driver['find']>): Step[] {
   if (!hits?.length || hits.length > 4) return []
   const steps: Step[] = []
   for (const hit of hits) {

@@ -28,7 +28,7 @@ test('approval modes change prompts but never override protected targets', () =>
     assert.equal(resolveApprovalMode(mode), mode)
     assert.equal(applyApprovalMode(mode, 'allow'), mode === 'always' ? 'confirm' : 'allow')
     assert.equal(applyApprovalMode(mode, send), mode === 'full' ? 'allow' : 'confirm')
-    assert.equal(applyApprovalMode(mode, protectedField), 'deny')
+    assert.equal(applyApprovalMode(mode, protectedField), 'secureField')
   }
 })
 
@@ -51,16 +51,16 @@ test('a routine label from the planner cannot waive a consequential step', () =>
     assert.equal(assess(name, click, button, match), 'confirm')
   }
   assert.equal(assess(goal, click, { ...button, name: 'Settings' }), 'allow')
-  assert.equal(assess(goal, click, { ...button, secure: true }, match), 'deny')
-  assert.equal(assess(goal, click, { ...button, app: 'Terminal' }, match), 'deny')
+  assert.equal(assess(goal, click, { ...button, secure: true }, match), 'secureField')
+  assert.equal(assess(goal, click, { ...button, app: 'Terminal' }, match), 'restrictedApp')
 })
 
 test('input must be literal, focused and editable and Enter needs separate approval', () => {
   const field = { ...button, focused: true, role: 'AXSearchField' }
   const type: Step = { ...click, kind: 'type', value: 'Settings' }
   assert.equal(assess(goal, type, field), 'allow')
-  assert.equal(assess(goal, type, { ...field, focused: false }), 'deny')
-  assert.equal(assess(goal, { ...type, value: 'invented' }, field), 'deny')
+  assert.equal(assess(goal, type, { ...field, focused: false }), 'fieldNotFocused')
+  assert.equal(assess(goal, { ...type, value: 'invented' }, field), 'nonLiteralText')
   assert.equal(assess(goal, { ...type, kind: 'key', value: 'enter' }, field), 'confirm')
 })
 
@@ -68,7 +68,7 @@ test('focusing a verified editor is distinct from sending its contents', () => {
   const field = { ...button, role: 'AXTextArea' }
   const focus = { ...click, target: 'Message', purpose: 'Focus the editor' }
   assert.equal(assess('Send hello', focus, field), 'allow')
-  assert.equal(assess('Send hello', focus, { ...field, secure: true }), 'deny')
+  assert.equal(assess('Send hello', focus, { ...field, secure: true }), 'secureField')
   assert.equal(assess('Send hello', { ...focus, risk: 'uncertain' }, field), 'confirm')
   assert.equal(assess('Send hello', { ...focus, kind: 'key', value: 'enter' }, { ...field, focused: true }), 'confirm')
 })
@@ -80,10 +80,10 @@ test('literal draft text in a verified focused editor does not require submit ap
   assert.equal(assess(request, draft, editor), 'allow')
   assert.equal(assess(request, draft, { ...editor, role: 'AXTextField' }), 'allow')
   assert.equal(assess(request, draft, { ...editor, role: 'AXComboBox' }), 'confirm')
-  assert.equal(assess(request, draft, { ...editor, role: 'AXButton' }), 'deny')
-  assert.equal(assess(request, draft, { ...editor, focused: false }), 'deny')
-  assert.equal(assess(request, draft, { ...editor, secure: true }), 'deny')
-  assert.equal(assess(request, { ...draft, value: 'changed' }, editor), 'deny')
+  assert.equal(assess(request, draft, { ...editor, role: 'AXButton' }), 'notEditable')
+  assert.equal(assess(request, draft, { ...editor, focused: false }), 'fieldNotFocused')
+  assert.equal(assess(request, draft, { ...editor, secure: true }), 'secureField')
+  assert.equal(assess(request, { ...draft, value: 'changed' }, editor), 'nonLiteralText')
   assert.equal(assess(request, { ...draft, risk: 'uncertain' }, editor), 'confirm')
   assert.equal(assess(request, { ...draft, kind: 'key', value: 'enter' }, editor), 'confirm')
   assert.equal(assess(request, { ...click, target: 'Send' }, { ...button, name: 'Send' }), 'confirm')
@@ -111,7 +111,14 @@ test('invalid action batches, keys, hidden controls and coordinates fail closed'
   assert.deepEqual(await run(click), click)
   const mark = { type: 'underline', x1: 100, y1: 60, x2: 240, y2: 80, color: 'blue' }
   const done = { kind: 'done', summary: 'Settings is visible', marks: [mark] }
-  assert.deepEqual(await run(done), done)
+  const rect = { ...mark, type: 'rect', label: done.summary, weight: 'bold' }
+  assert.deepEqual(await run(done), { ...done, marks: [rect] })
+  const circle = { ...rect, type: 'circle', label: 'Settings found' }
+  assert.deepEqual(await run({ ...done, marks: [circle] }), { ...done, marks: [circle] })
+  const explicit = await plan(config, 'Underline Settings', 'frame', [], [], new AbortController().signal, async () => reply(done))
+  assert.deepEqual(explicit, done)
+  const negative = await plan(config, '不要用下划线', 'frame', [], [], new AbortController().signal, async () => reply(done))
+  assert.deepEqual(negative, { ...done, marks: [rect] })
   await assert.rejects(run({ ...done, marks: [{ ...mark, type: 'redact' }] }))
 })
 
@@ -156,13 +163,13 @@ test('target choices contain no runnable input or implied approval', async () =>
 test('live duplicate controls are mapped to the selected display and ambiguous replies stay paused', () => {
   const bounds = { x: -1000, y: 0, width: 1000, height: 500 }
   const top = { name: 'Settings', x: -100, y: 100 }
-  const options = matchingControls(click, bounds, { find: () => [{ ...top, y: 300 }, top] })
+  const options = matchingControls(click, bounds, [{ ...top, y: 300 }, top])
   assert.deepEqual(options.map(({ x, y }) => [x, y]), [[900, 200], [900, 600]])
   assert.equal(choiceIndex('Settings', options), -1)
   assert.equal(choiceIndex('left', options), -1)
   assert.equal(choiceIndex('下面那个', options), 1)
-  assert.deepEqual(matchingControls(click, bounds, { find: () => [top, { ...top, x: 20 }] }), [])
-  assert.deepEqual(matchingControls(click, bounds, { find: () => null }), [])
+  assert.deepEqual(matchingControls(click, bounds, [top, { ...top, x: 20 }]), [])
+  assert.deepEqual(matchingControls(click, bounds, null), [])
 })
 
 test('clarifying descriptions can only select a valid shown option', async () => {
@@ -241,7 +248,7 @@ test('cancellation, real user input, or a different foreground app prevents foll
 
 test('only fixed browser navigation shortcuts can be requested and shortcuts carry no arbitrary input', async () => {
   const run = (data: unknown) => plan(config, goal, 'frame', [], [], new AbortController().signal, async () => reply(data))
-  const action = { kind: 'shortcut', value: 'cmd+l', purpose: 'Focus the address bar' }
+  const action = { kind: 'shortcut', value: process.platform === 'win32' ? 'ctrl+l' : 'cmd+l', purpose: 'Focus the address bar' }
   assert.deepEqual(await run(action), action)
   await assert.rejects(run({ ...action, value: 'cmd+space' }))
   await assert.rejects(run({ ...action, value: 'cmd+q' }))

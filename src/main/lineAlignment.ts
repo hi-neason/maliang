@@ -21,7 +21,7 @@ export function labelGaps(frame: Pick<NativeImage, 'getSize' | 'toBitmap'>, scre
   let bitmap: Buffer | undefined
   return (mark: Mark) => {
     const gaps: LabelGap[] = []
-    if (!mark.label || (mark.type !== 'underline' && mark.type !== 'highlight')) return gaps
+    if (!mark.label || !['underline', 'highlight', 'rect', 'circle'].includes(mark.type)) return gaps
     const pixels = bitmap ??= frame.toBitmap()
     if (pixels.length !== width * height * 4) return gaps
     const rows = mark.label.split('\n').reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / 19)), 0)
@@ -47,16 +47,20 @@ export function labelGaps(frame: Pick<NativeImage, 'getSize' | 'toBitmap'>, scre
 
 // Work only on the same, already masked frame that went to the model. Keep
 // coordinates normalized so the overlay can use its own logical pixel size.
-export function lineAligner(frame: Pick<NativeImage, 'getSize' | 'toBitmap'>) {
+export function lineAligner(frame: Pick<NativeImage, 'getSize' | 'toBitmap'>, fitResultBoxes = false) {
   const { width, height } = frame.getSize()
   let bitmap: Buffer | undefined
   return (mark: Mark, codeLine?: CodeLine): Mark => {
-    if (mark.type !== 'highlight' && mark.type !== 'underline') return mark
+    const box = fitResultBoxes && mark.type === 'rect'
+    if (!box && mark.type !== 'highlight' && mark.type !== 'underline') return mark
     const x = Math.round(mark.x1 * width / 1000)
     const y = Math.round(mark.y1 * height / 1000)
     const w = Math.round(mark.x2 * width / 1000) - x
     const h = Math.round(mark.y2 * height / 1000) - y
-    if (!codeLine && (h < 5 || h > height * .06 || w < h * 1.5)) return mark
+    // A very short result such as “ok” can be almost square. Keep the
+    // stricter aspect ratio for ordinary line annotations.
+    const compact = box && w < h * 1.5
+    if (!codeLine && (h < 5 || h > height * (box ? .09 : .06) || w < h * (compact ? .6 : 1.5))) return mark
     const pixels = bitmap ??= frame.toBitmap()
     if (pixels.length !== width * height * 4) return mark
     if (codeLine) return alignCodeLine({ pixels, width, height }, mark, codeLine) ?? mark
@@ -86,10 +90,10 @@ export function lineAligner(frame: Pick<NativeImage, 'getSize' | 'toBitmap'>) {
     }
 
     const candidates = []
-    for (const band of runs(rows, Math.max(5, Math.min(15, w / 28)), 1)) {
+    for (const band of runs(rows, Math.max(compact ? 4 : 5, Math.min(15, w / 28)), 1)) {
       const size = band.end - band.start
       const dy = Math.abs(top + band.start + size / 2 - (y + h / 2))
-      if (size < Math.max(5, h * .28) || size > h * 1.6 || dy > h) continue
+      if (size < Math.max(5, h * .28) || size > h * 1.6 || dy > h * (box ? .5 : 1)) continue
       if ((!band.start && top > 0) || (band.end === rows.length && bottom < height)) continue
       const cols = new Uint16Array(stride)
       for (let row = band.start; row < band.end; row++) {
@@ -108,7 +112,7 @@ export function lineAligner(frame: Pick<NativeImage, 'getSize' | 'toBitmap'>) {
     // Preserve multi-line selections and ties between neighboring rows.
     if (!best || (next && next.score - best.score < .2) || candidates.filter(c => c.dy < h / 2).length > 1) return mark
 
-    const pad = Math.max(2, Math.round(best.size * .22))
+    const pad = box ? 1 : Math.max(2, Math.round(best.size * .22))
     // A phrase inside a longer line has no reliable horizontal boundaries.
     const whole = best.end - best.start <= w * 1.2 && best.start > left + 1 && best.end < right - 1
     const norm = (n: number, total: number) => Math.round(Math.max(0, Math.min(total, n)) * 10000 / total) / 10
