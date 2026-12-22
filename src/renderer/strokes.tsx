@@ -96,7 +96,10 @@ export function Shape({ item, height, style, weight = 'regular' }: Props) {
   const { x, y, width: w, height: h } = bounds
   const color = colors[mark.color]
   const scale = weights[weight]
-  const width = (style === 'standard' && mark.type === 'underline' ? 2.5 : widths[style]) * scale
+  // Keep the contrasting outline inside the gap between tightly spaced lines.
+  const standardLine = style === 'standard' && mark.type === 'underline'
+  const lineWidth = h > 0 ? Math.max(1.2, Math.min(2.5, h / 10)) : 2.5
+  const width = (standardLine ? lineWidth : widths[style]) * scale
   const marker = style === 'marker'
   const brush = style === 'brush'
   const highlight = mark.type === 'highlight'
@@ -153,11 +156,12 @@ export function Shape({ item, height, style, weight = 'regular' }: Props) {
   const shape = geometry()
   if (!shape) return null
   const stroke = highlight ? width * .55 : width
+  const outline = standardLine ? Math.max(.8, lineWidth * .5) : 2
   const dash = style === 'dashed' ? `${7*scale} ${7*scale}` : undefined
   return <g fill="none" color={color} strokeLinecap="round" strokeLinejoin="round" strokeDasharray={dash}>
     {highlight && !marker && <rect {...bounds} rx={3} fill={color} fillOpacity={.17 + .09 * scale} />}
     {((!highlight && !marker) || mark.color === 'white') && <g color={contrast} stroke={contrast}
-      opacity={highlight ? .35 : style === 'minimal' ? .58 : .85} strokeWidth={filledStroke ? 1.7 : stroke + 2}>{shape}</g>}
+      opacity={highlight ? .35 : style === 'minimal' || standardLine ? .58 : .85} strokeWidth={filledStroke ? 1.7 : stroke + outline}>{shape}</g>}
     {style === 'neon' ? <>
       <g stroke={color} strokeWidth={stroke + 1} style={{ filter: `drop-shadow(0 0 ${3*scale}px ${color})` }}>{shape}</g>
       <g stroke={mark.color === 'white' ? '#d5f5ff' : '#fff'} strokeWidth={stroke * .35}>{shape}</g>

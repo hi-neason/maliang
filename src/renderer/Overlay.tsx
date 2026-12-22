@@ -111,7 +111,7 @@ function AgentPointer({ cursor, size }: { cursor: AgentCursor; size: Size }) {
   </g>
 }
 
-export function Scene({ marks, style, weight, effect, animate = [], targets, cursor, size }: Drawing & { size: Size }) {
+export function Scene({ marks, labelGaps, style, weight, effect, animate = [], targets, cursor, size }: Drawing & { size: Size }) {
   const id = useId()
   const [context] = useState(() => {
     const ctx = document.createElement('canvas').getContext('2d')!
@@ -154,7 +154,7 @@ export function Scene({ marks, style, weight, effect, animate = [], targets, cur
         </g>
       </Reveal>
     }
-    const label = layoutLabel(item, size, obstacles, text => context.measureText(text).width)
+    const label = layoutLabel(item, size, obstacles, text => context.measureText(text).width, labelGaps?.[index])
     if (label) {
       obstacles.push(label.box)
       labels.push(<Reveal key={key} item={item} effect={motion === 'none' ? 'none' : 'fade'}

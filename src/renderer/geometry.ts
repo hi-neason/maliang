@@ -1,4 +1,4 @@
-import type { Mark } from '../shared'
+import type { LabelGap, Mark } from '../shared'
 
 type Size = { width: number; height: number }
 type Rect = Size & { x: number; y: number }
@@ -27,11 +27,16 @@ function overlap(a: Rect, b: Rect) {
 
 export function layoutLabel(
   item: ReturnType<typeof project>, screen: Size, obstacles: Rect[],
-  measure: (text: string) => number
+  measure: (text: string) => number, gaps: LabelGap[] = []
 ) {
   const { mark, bounds, x1, y1 } = item
   if (!mark.label?.trim()) return
-  const maxWidth = Math.max(1, Math.min(280, screen.width - 36))
+  // Keep a short caption on one line when the empty area can accommodate
+  // the full text, horizontal padding and clearance on both sides.
+  const textWidth = measure(mark.label.trim())
+  const fits = textWidth <= 364 && gaps.some(({ start, end }) =>
+    (end - Math.max(start, mark.x2)) * screen.width / 1000 >= textWidth + 24 + 18)
+  const maxWidth = Math.max(1, Math.min(fits ? 364 : 280, screen.width - 36))
   const lines: string[] = []
   let line = ''
   for (const char of mark.label.trim()) {
@@ -61,7 +66,19 @@ export function layoutLabel(
   const { x, y } = target
   const midY = y + (target.height - height) / 2
   const midX = x + (target.width - width) / 2
+  const spaces = gaps.flatMap(gap => {
+    const start = gap.start * screen.width / 1000 + 9
+    const end = gap.end * screen.width / 1000 - 9
+    const right = Math.max(start, x + target.width + 9)
+    const left = Math.min(end, x - 9) - width
+    if (right + width <= end) return [fit(right, midY)]
+    if (left >= start) return [fit(left, midY)]
+    return []
+  })
+  const distance = (box: Rect) => Math.abs(box.x - midX)
+  spaces.sort((a, b) => distance(a) - distance(b) || b.x - a.x)
   const candidates = [
+    ...spaces,
     fit(x + target.width + 9, midY), fit(x - width - 9, midY),
     fit(midX, y - height - 9), fit(midX, y + target.height + 9)
   ]

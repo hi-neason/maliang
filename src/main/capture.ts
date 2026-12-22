@@ -2,6 +2,7 @@ import { desktopCapturer, nativeImage, systemPreferences, type Display, type Nat
 import { maskBounds } from '../masking'
 import type { Mark } from '../shared'
 import { AppError } from './errors'
+import { labelGaps, lineAligner } from './lineAlignment'
 
 export class PermissionError extends AppError {
   constructor() { super('permission') }
@@ -50,6 +51,25 @@ export function encodeFrame(frame: NativeImage, quality: number) {
   return 'data:image/jpeg;base64,' + frame.toJPEG(quality).toString('base64')
 }
 
+// Only the marked region of the already masked capture leaves the device on
+// a single-target explanation. Keep adjacent lines outside the crop.
+export function focusMark(frame: NativeImage, mark: Mark) {
+  const { width, height } = frame.getSize()
+  const x = Math.max(0, Math.floor(mark.x1 * width / 1000) - 4)
+  const right = Math.min(width, Math.ceil(mark.x2 * width / 1000) + 4)
+  const bottom = Math.min(height, Math.ceil(mark.y2 * height / 1000) + 1)
+  const y = Math.max(0, Math.min(Math.floor(mark.y1 * height / 1000) - 1, bottom - 16))
+  const crop = frame.crop({ x, y, width: right - x, height: bottom - y })
+  const scale = Math.min(3, 1600 / Math.max(right - x, bottom - y))
+  return encodeFrame(scale > 1 ? crop.resize({ width: Math.round((right - x) * scale) }) : crop, 95)
+}
+
 export async function capture(display: Display, masks: Mark[] = []) {
-  return encodeFrame(await captureImage(display, masks), 92)
+  const frame = await captureImage(display, masks)
+  return {
+    get imageUrl() { return encodeFrame(frame, 92) },
+    align: lineAligner(frame),
+    labelGaps: labelGaps(frame, display.bounds.height),
+    focus: (mark: Mark) => focusMark(frame, mark)
+  }
 }

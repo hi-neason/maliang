@@ -30,6 +30,15 @@ test('an occupied right edge shifts the caption away from both the mark and its 
   assert.ok(label.box.x + label.box.width < item.bounds.x)
 })
 
+test('a short code explanation uses a wider blank area without leaving a word on its own line', () => {
+  const item = project({ ...mark, type: 'underline', x2: 450, label: '定义一个函数，用于获取屏幕媒体访问权限的状态。' }, screen)
+  const layout = (end: number) => layoutLabel(item, screen, [item.bounds], measure, [{ start: 500, end }])!
+  assert.equal(layout(770).lines.length, 2)
+  const wide = layout(900)
+  assert.deepEqual(wide.lines, [item.mark.label])
+  assert.ok(wide.box.x > screen.width / 2 && wide.box.x + wide.box.width < screen.width * .9)
+})
+
 test('a horizontal arrow leaves room for the label behind its tail', () => {
   const item = project({ ...mark, type: 'arrow', y2: mark.y1 }, screen)
   const { box } = layoutLabel(item, screen, [item.bounds], measure)!

@@ -27,7 +27,14 @@ export function resolveApprovalMode(value: unknown): ApprovalMode {
 export type Preferences = ModelConfig & Appearance & { language: Language; approvalMode: ApprovalMode }
 export type TargetPoint = { x: number; y: number }
 export type AgentCursor = TargetPoint & { from: TargetPoint; phase: 'move' | 'confirm' | 'click'; sequence: number }
-export type Drawing = Appearance & { marks: Mark[]; animate?: number[]; targets?: TargetPoint[]; cursor?: AgentCursor }
+export type LabelGap = { start: number; end: number }
+export type Drawing = Appearance & {
+  marks: Mark[]
+  labelGaps?: (LabelGap[] | undefined)[]
+  animate?: number[]
+  targets?: TargetPoint[]
+  cursor?: AgentCursor
+}
 
 export type Mark = Partial<Appearance> & {
   type: typeof markTypes[number]

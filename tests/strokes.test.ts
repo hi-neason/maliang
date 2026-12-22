@@ -37,6 +37,16 @@ test('stroke weight changes each pen without moving the target', () => {
   }
 })
 
+test('the standard underline and its outline fit between compact lines without moving the baseline', () => {
+  const size = { width: 1000, height: 1000 }
+  const item = project({ type: 'underline', color: 'red', x1: 125, y1: 300, x2: 420, y2: 316 }, size)
+  const svg = renderToStaticMarkup(createElement(Shape, { style: 'standard', item, height: size.height }))
+  const strokes = [...svg.matchAll(/stroke-width="([\d.]+)"/g)].map(m => Number(m[1]))
+  assert.equal(strokes.length, 2)
+  assert.ok(strokes[0] <= 3 && strokes[0] > strokes[1] && strokes[1] >= 1)
+  assert.match(svg, /translate\(125 316\)/)
+})
+
 test('every pen also changes outline, arrow and highlight rendering', () => {
   for (const type of ['rect', 'circle', 'arrow', 'highlight'] as const) {
     const item = project({ type, color: 'green', x1: 990, y1: 950, x2: 100, y2: 80 }, { width: 1400, height: 900 })

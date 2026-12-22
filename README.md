@@ -121,7 +121,7 @@ Request red, orange, green, blue, purple, yellow, cyan, pink, white or black. An
 
 ## Privacy and masking
 
-- **What leaves your device.** Each annotation request sends a JPEG of the target display, your instruction and the current marks, including coordinates and note text. Maliang does not continuously record or save screenshots. Your provider's retention policy applies.
+- **What leaves your device.** Annotation requests usually send a JPEG of the target display, your instruction and the current marks, including coordinates and note text. For a recognized single-target explanation such as “Explain this code” after marking line 14, Maliang sends only a close-up of the target and your instruction. Arrows, multiple targets and combined edits can still require the full screen. Maliang does not continuously record or save screenshots. Your provider's retention policy applies.
 - **Computer Use.** The same model receives task instructions, screenshots, action history, optional target close-ups and free-form clarifications. Hide unrelated content across the entire display before starting. Approval prompts cannot guarantee that the model will detect every sensitive action.
 - **What the model can see.** It needs the original image to find new targets. On later requests, Maliang overwrites pixels within existing mosaic and solid masks before encoding the JPEG. Newly visible or missed content can still reach the provider.
 - **What viewers can see.** A mosaic uses opaque generated blocks independent of the source pixels. Solid redaction uses black. Both cover only the desktop overlay. Sharing the underlying application window directly can expose the original content.

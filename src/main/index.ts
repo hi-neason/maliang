@@ -9,7 +9,7 @@ import { choiceIndex, needsInterpretation } from './computer/choices'
 import { getDriver } from './computer/driver'
 import { runComputerTask, TaskError } from './computer/runner'
 import type { Step } from './computer/planner'
-import { defaultAppearance, isMask, promptOverhang, type Action, type AgentCursor, type Mark, type Preferences, type PanelState, type TaskStatus, type TargetPoint, type View } from '../shared'
+import { defaultAppearance, isMask, promptOverhang, type Action, type AgentCursor, type LabelGap, type Mark, type Preferences, type PanelState, type TaskStatus, type TargetPoint, type View } from '../shared'
 import { annotate, testConnection } from './vision'
 import { capture, PermissionError } from './capture'
 import { load, preferences, save, systemLanguage } from './config'
@@ -25,6 +25,8 @@ let tray: Tray
 let trayMenu: Menu
 let config: Preferences | undefined
 let marks: Mark[] = []
+// Layout follows the mark through undo/redo and stays out of model requests.
+const captionGaps = new WeakMap<Mark, LabelGap[]>()
 const history: Mark[][] = []
 const future: Mark[][] = []
 const hasSession = () => marks.length > 0 || history.length > 0 || future.length > 0
@@ -56,7 +58,8 @@ function publish() {
 
 function draw(visible = marks, animate: number[] = [], targets?: TargetPoint[], cursor?: AgentCursor) {
   const { style, weight, effect } = config ?? defaultAppearance
-  overlay.webContents.send('marks', { marks: visible, style, weight, effect, animate, targets, cursor })
+  const labelGaps = visible.map(mark => captionGaps.get(mark))
+  overlay.webContents.send('marks', { marks: visible, labelGaps, style, weight, effect, animate, targets, cursor })
 }
 
 function displayMarks(animate?: number[]) {
@@ -279,6 +282,9 @@ async function submit(text: string) {
       return
     }
     const changed = recordMarks(result)
+    for (const i of changed) {
+      if (result[i].label) captionGaps.set(result[i], frame.labelGaps(result[i]))
+    }
     state.revision++
     displayMarks(changed)
     show('prompt')

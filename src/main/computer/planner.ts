@@ -181,7 +181,7 @@ export async function identify(
   const { kind, x, y } = step
   const input = JSON.stringify({ goal, kind, x, y, detailPoint: { x: detail.x, y: detail.y } })
   const system = identification + '\nWrite the name in ' + language(config) + '.'
-  const content = await request(config, system, input, frame, signal, transport, detail.url)
+  const content = await request(config, system, input, frame, signal, transport, { detailUrl: detail.url })
   const result = object(decode(content), ['name', 'risk', 'confidence'])
   return { name: text(result.name, 80), risk: risk(result.risk), confidence: bounded(result.confidence, 1) }
 }

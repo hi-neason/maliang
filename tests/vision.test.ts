@@ -1,12 +1,162 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { annotate, testConnection, validateConfig } from '../src/main/vision'
+import { annotate, request, testConnection, validateConfig, type Transport } from '../src/main/vision'
 
 const config = { baseUrl: 'https://example.org/v1/', apiKey: 'secret', model: 'vision' }
 const mark = { type: 'underline', color: 'red', x1: 0, y1: 420, x2: 1000, y2: 440 }
 const image = 'data:image/jpeg;base64,aW1hZ2U='
 const run = () => annotate(config, 'Mark the date', image, new AbortController().signal)
 const reply = (content: string) => Response.json({ choices: [{ message: { content } }] })
+const flash = { ...config, baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-v4-flash' }
+
+test('only official DeepSeek V4 Flash annotations and edits use fast JSON mode and the longer deadline', async t => {
+  const timeout = t.mock.method(AbortSignal, 'timeout', () => new AbortController().signal)
+  const signal = new AbortController().signal
+  const check = (fast: boolean, output: unknown = { marks: [] }): Transport => async (_, init) => {
+    const body = JSON.parse(String(init.body))
+    assert.deepEqual(body.thinking, fast ? { type: 'disabled' } : undefined)
+    assert.deepEqual(body.response_format, fast ? { type: 'json_object' } : undefined)
+    assert.equal(body.temperature, fast ? 0 : undefined)
+    assert.equal(timeout.mock.calls.at(-1)?.arguments[0], fast ? 120_000 : 60_000)
+    return reply(JSON.stringify(output))
+  }
+  const [first] = await annotate(flash, 'Mark the date', image, signal, check(true, { marks: [mark] }))
+  await annotate({ ...flash, baseUrl: flash.baseUrl + '/chat/completions' }, 'Remove it', image, signal,
+    check(true, { add: [], update: [], remove: [1] }), [first])
+  await annotate({ ...flash, baseUrl: 'https://api.deepseek.com.example.org' }, 'Test', image, signal, check(false))
+  await annotate({ ...flash, model: 'another-model' }, 'Test', image, signal, check(false))
+  await request(flash, 'Plan', 'Test', image, signal, check(false))
+})
+
+test('DeepSeek JSON mode rejects arrays, fenced objects and conflicting result formats', async () => {
+  const data = JSON.stringify({ marks: [mark] })
+  for (const content of [JSON.stringify([mark]), '```json\n' + data + '\n```', JSON.stringify({ marks: [mark], remove: [1] })]) {
+    await assert.rejects(annotate(flash, '第14行代码', image, new AbortController().signal,
+      async () => reply(content)), /Invalid mark/)
+  }
+})
+
+test('explanations address existing shapes by ID, even when captions repeat or empty arrays are omitted', async () => {
+  const first = { ...mark, type: 'rect' as const, color: 'purple' as const, label: '项目文件变更' }
+  const second = { ...first, color: 'orange' as const, y1: 640, y2: 740 }
+  const mask = { ...first, type: 'redact' as const, color: 'black' as const, label: undefined }
+  const current = [first, mask, second]
+  const update = [{ id: 3, label: '展示库存和页面的改动。' }, { id: 1, label: '展示结算功能的改动。' }]
+  for (const response of [{ update }, { add: [], update, remove: [] }]) {
+    const result = await annotate(flash, '给出文字解释', image, new AbortController().signal, async (_, init) => {
+      const { messages } = JSON.parse(String(init.body))
+      assert.match(messages[0].content, /explanation.*caption edit/i)
+      const input = JSON.parse(messages[1].content[0].text)
+      assert.equal(input.instruction, '给出文字解释')
+      assert.deepEqual(input.current.map((item: { id: number }) => item.id), [1, 3])
+      return reply(JSON.stringify(response))
+    }, current)
+    assert.deepEqual(result, [{ ...first, label: update[1].label }, mask, { ...second, label: update[0].label }])
+    assert.equal(result[1], mask)
+    assert.equal(first.label, '项目文件变更')
+  }
+})
+
+test('ordinary edit shorthand never accepts invalid IDs, oversized text, movement or removal', async () => {
+  const caption = { id: 1, label: 'Explanation' }
+  const current = [{ ...mark, type: 'rect' as const, color: 'blue' as const }]
+  for (const response of [
+    {}, { update: [] }, { update: [null] }, { update: [caption, caption] },
+    { update: [{ ...caption, id: 2 }] }, { update: [{ ...caption, label: 'x'.repeat(81) }] },
+    { update: [{ ...caption, x1: 50 }] }, { remove: [1] }, { update: [caption], add: [mark] }
+  ]) {
+    await assert.rejects(annotate(config, 'Add a caption', image, new AbortController().signal,
+      async () => reply(JSON.stringify(response)), current), /Invalid mark/)
+  }
+})
+
+test('a focused code explanation sends only the recent crop and changes only its label', async () => {
+  const line = { ...mark, type: 'underline' as const, color: 'red' as const, x1: 173, x2: 350.8, y1: 354.6, y2: 367.8 }
+  const other = { ...line, y1: 500, y2: 514 }
+  const mask = { ...line, type: 'redact' as const, color: 'black' as const }
+  const current = [other, mask, line]
+  const crop = 'data:image/jpeg;base64,Y3JvcA=='
+  const frame = {
+    get imageUrl(): string { throw Error('unexpected full-screen encoding') },
+    align: () => assert.fail('existing shape moved'),
+    focus: (target: unknown) => { assert.equal(target, line); return crop }
+  }
+  for (const prompt of ['给出这段代码的说明文字', '请解释一下这行代码。', 'Explain this code']) {
+    const caption = '定义一个函数，用于读取屏幕录制权限状态。'
+    const result = await annotate(flash, prompt, frame, new AbortController().signal, async (_, init) => {
+      const { messages } = JSON.parse(String(init.body))
+      assert.match(messages[0].content, /ONLY key is "label"/)
+      assert.doesNotMatch(messages[0].content, /"add"|"update"|"marks"|gutterX/)
+      assert.deepEqual(messages[1].content, [
+        { type: 'text', text: prompt }, { type: 'image_url', image_url: { url: crop } }
+      ])
+      return reply(JSON.stringify({ label: caption + '多余解释'.repeat(25) }))
+    }, current, [2, 3])
+    assert.equal(result[0], other)
+    assert.equal(result[1], mask)
+    assert.deepEqual(result[2], { ...line, label: caption })
+    assert.equal('label' in line, false)
+  }
+})
+
+test('a single caption rejects extra keys, arbitrary prose and edits, and bounds an unbroken label', async () => {
+  const line = { ...mark, type: 'underline' as const, color: 'red' as const }
+  const frame = { imageUrl: image, align: () => line, focus: () => image }
+  const run = (s: string) => annotate(flash, '给出这段代码的说明文字', frame, new AbortController().signal,
+    async () => reply(s), [line])
+  for (const content of ['prose', '[]', 'null', '{"label":null}', '{"label":" "}', '{"label":"x","x2":1}',
+    '{"label":"x","remove":[1]}', '{"label":"x","id":1}', '{"update":[{"id":1,"label":"x"}]}']) {
+    await assert.rejects(run(content), /no usable caption/)
+  }
+  const [result] = await run(JSON.stringify({ label: '字'.repeat(78) + '🌞多余' }))
+  assert.equal(result.label, '字'.repeat(78) + '…')
+})
+
+test('explanation batches reject masked or duplicate IDs, movement and deletion even in full edit objects', async () => {
+  const first = { ...mark, type: 'underline' as const, color: 'red' as const }
+  const mask = { ...first, type: 'mosaic' as const, color: 'black' as const }
+  const current = [first, mask, { ...first, y1: 500, y2: 520 }]
+  const caption = { id: 1, label: '说明' }
+  for (const data of [
+    { update: [caption, caption] }, { update: [{ ...caption, id: 2 }] }, { update: [{ ...caption, id: '3' }] },
+    { add: [], update: [{ ...caption, x1: 20 }], remove: [] }, { update: [caption], remove: [2] },
+    { update: [caption], add: [mark] }, { update: [caption], extra: true }
+  ]) {
+    await assert.rejects(annotate(flash, '给出文字解释', image, new AbortController().signal,
+      async () => reply(JSON.stringify(data)), current), /no usable caption/)
+  }
+  assert.deepEqual(await annotate(flash, '给出文字解释', image, new AbortController().signal,
+    async () => assert.fail('no eligible targets'), [mask]), [mask])
+})
+
+test('a combined edit and explanation stays on the ordinary edit protocol', async () => {
+  const line = { ...mark, type: 'underline' as const, color: 'red' as const }
+  const frame = { imageUrl: image, align: () => line, focus: () => assert.fail('compound edit') }
+  const [next] = await annotate(flash, '解释这行代码并把下划线改为蓝色', frame, new AbortController().signal,
+    async () => reply('{"add":[],"update":[{"id":1,"label":"查询权限。","color":"blue"}],"remove":[]}'), [line])
+  assert.deepEqual(next, { ...line, color: 'blue', label: '查询权限。' })
+})
+
+test('a stalled response after HTTP 200 can time out or be cancelled without resending the screenshot', async t => {
+  const deadline = new AbortController()
+  t.mock.method(AbortSignal, 'timeout', () => deadline.signal)
+  for (const cancel of [true, false]) {
+    const user = new AbortController()
+    let calls = 0
+    const result = annotate(flash, 'Highlight key lines', image, user.signal, async (_, init) => {
+      calls++
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array([32]))
+          init.signal!.addEventListener('abort', () => controller.error(new Error('aborted')))
+        },
+        pull() { (cancel ? user : deadline).abort() }
+      }))
+    })
+    await assert.rejects(result, cancel ? /cancelled/ : /timed out/)
+    assert.equal(calls, 1)
+  }
+})
 
 test('validates endpoints and normalizes local model settings', () => {
   const local = { baseUrl: 'http://127.0.0.1:8080', model: ' local ', apiKey: '' }

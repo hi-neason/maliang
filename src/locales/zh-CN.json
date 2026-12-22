@@ -67,6 +67,7 @@
   "selectAll": "全选",
   "errors": {
     "invalidResult": "模型返回的标注格式或坐标无效，请重试或更换支持视觉定位的模型。",
+    "invalidCaption": "模型未返回可用的说明文字。请确认标注内容清晰可见后重试。",
     "invalidModel": "请填写正确的模型名称。",
     "invalidKey": "API Key 格式不正确。",
     "invalidUrl": "请填写完整的模型接口地址。",

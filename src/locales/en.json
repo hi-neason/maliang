@@ -67,6 +67,7 @@
   "selectAll": "Select All",
   "errors": {
     "invalidResult": "Invalid mark data or coordinates. Retry or switch to a model with visual grounding.",
+    "invalidCaption": "The model returned no usable caption. Check that the marked content is visible and try again.",
     "invalidModel": "Enter a valid model ID.",
     "invalidKey": "Invalid API key format.",
     "invalidUrl": "Enter a complete API endpoint URL.",

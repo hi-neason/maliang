@@ -38,11 +38,19 @@ const server = http.createServer(async (req, res) => {
   assert.equal(req.url, '/v1/chat/completions')
   let raw = ''
   for await (const chunk of req) raw += chunk
-  const [text, image] = JSON.parse(raw).messages[1].content
+  const { messages } = JSON.parse(raw)
+  const [text, image] = messages[1].content
   const probe = image.image_url.url.startsWith('data:image/png')
   if (!probe) assert(image.image_url.url.startsWith('data:image/jpeg'))
   if (text.text === 'Slow request') await new Promise(resolve => gates.push(resolve))
-  const content = probe ? 'GREEN' : JSON.stringify({ marks: [mark] })
+  const explain = text.text === '给出这段代码的说明文字'
+  if (explain) {
+    assert.match(messages[0].content, /ONLY key is "label"/)
+    assert.equal(messages[1].content.length, 2)
+    const crop = nativeImage.createFromDataURL(image.image_url.url).getSize()
+    assert(crop.width > 0 && crop.height > 0 && crop.height < screen.getPrimaryDisplay().bounds.height / 3)
+  }
+  const content = probe ? 'GREEN' : JSON.stringify(explain ? { label: '查询当前权限。' } : { marks: [mark] })
   res.end(JSON.stringify({ choices: [{ message: { content } }] }))
 })
 const run = code => panel.webContents.executeJavaScript(code)
@@ -179,6 +187,16 @@ async function test() {
   const line = await layer.webContents.executeJavaScript('document.querySelector("line").getBoundingClientRect().toJSON()')
   assert(Math.abs(line.y - target.bounds.height * 0.325) < 1)
   assert(Math.abs(line.x - target.bounds.width * 0.1) < 1)
+  await fill('.prompt input', '给出这段代码的说明文字')
+  await click('.prompt button:is(.annotate, .send)')
+  const caption = () => layer.webContents.executeJavaScript('document.querySelector("text")?.textContent')
+  await until(async () => await caption() === '查询当前权限。', 'missing explanation')
+  assert.deepEqual(await layer.webContents.executeJavaScript('document.querySelector("line").getBoundingClientRect().toJSON()'), line)
+  await click('.mark-actions button:first-child')
+  await until(async () => !await caption() && layer.isVisible(), 'undo caption')
+  await click('.mark-actions button:nth-child(2)')
+  await until(async () => await caption() === '查询当前权限。', 'redo caption')
+  assert.equal(captures, 2)
   await settings()
   await visible('.settings')
   assert(await run('document.querySelector("[value=standard]").checked'))
@@ -187,7 +205,7 @@ async function test() {
   await run(`document.querySelector('.preview-tools select').value = 'mosaic'
     document.querySelector('.preview-tools select').dispatchEvent(new Event('change', { bubbles: true }))`)
   await visible('.demo pattern')
-  assert.equal(captures, 1)
+  assert.equal(captures, 2)
   await click('input[value=marker]')
   await click('button.primary')
   await visible('.clear')
@@ -213,16 +231,16 @@ async function test() {
   await visible('.prompt')
   await wait(300)
   assert(!layer.isVisible())
-  assert.equal(captures, 2)
+  assert.equal(captures, 3)
   if (process.platform === 'darwin') {
     permission = 'denied'
     await fill('.prompt input', 'Check permissions')
     await click('.prompt button:is(.annotate, .send)')
     await visible('.warning button')
     await shot('warning')
-    assert.equal(captures, 2)
+    assert.equal(captures, 3)
   }
-  console.log('PASS settings, connection, capture, overlay, clear, cancellation, permission. UI previews:',path)
+  console.log('PASS settings, connection, capture, overlay, captions, undo/redo, clear, cancellation, permission. UI previews:',path)
 }
 test().then(() => app.exit(0)).catch(async err => {
   console.error(err, path)
