@@ -36,6 +36,15 @@ function shortName(app: Application) {
     ? part : undefined
 }
 
+// Resolve platform terminology only to the system copy. A synonym is
+// insufficient authority to launch a third-party app with the same name.
+function macUtility(name: string) {
+  if (/^(?:系统报告(?:页面|窗口)?|system report)$/u.test(name)) return 'System Information'
+  if (/^(?:(?:mac(?:os)?\s*上)?(?:对标|相当于|对应)?\s*(?:windows\s*)?任务管理器(?:的(?:程序|应用|软件))?|task manager)$/u.test(name)) {
+    return 'Activity Monitor'
+  }
+}
+
 export function resolveApplication(name: string, installed: Application[]) {
   const wanted = normalize(name).replace(/\.app$/, '')
   if (!wanted || /[\\/:\p{Cc}\p{Cf}]/u.test(wanted)) return []
@@ -43,7 +52,15 @@ export function resolveApplication(name: string, installed: Application[]) {
   if (exact.length) return exact
   const aliases = installed.filter(app => app.aliases?.some(label => normalize(label) === wanted))
   if (aliases.length) return aliases
-  return installed.filter(app => normalize(shortName(app) ?? '') === wanted)
+  const short = installed.filter(app => normalize(shortName(app) ?? '') === wanted)
+  if (short.length) return short
+  const utility = macUtility(wanted)
+  if (utility) return installed.filter(app => app.path === `/System/Applications/Utilities/${utility}.app`)
+  // Only strip one standalone descriptor. "WhatsApp" is a name, and a
+  // descriptor must never turn a substring or another alias into a match.
+  const base = wanted.replace(/(?:应用程序|应用|软件|游戏|(?<=\p{Script=Han})app|\s+app)$/u, '').trim()
+  if (base.length < 2 || base === wanted) return []
+  return installed.filter(app => app.names.some(label => normalize(label) === base))
 }
 
 // Preserve the user's spelling when the model returns another localized name.

@@ -79,6 +79,8 @@ You can describe the outcome without memorizing commands or listing clicks. The 
 - **Virtual pointer.** A pointer on the overlay travels to the target. It turns amber for approval and pulses when a click is issued. Supported buttons use macOS Accessibility or Windows UI Automation directly. Other clicks and scrolling may move the system pointer. Avoid using the keyboard and mouse while the task is running.
 - **Locating controls.** Maliang uses Windows UI Automation or macOS Accessibility to refine clicks and verify targets locally. Unverifiable controls or focus changes can stop the task. Windows secure desktops and elevated windows are outside the scope of ordinary desktop control.
 
+For version requests such as “Open About Dictionary”, Maliang checks the system app path and the About menu item, then verifies the app name and version in the macOS panel locally.
+
 ### Choose a target or approve a step
 
 When 2–4 similar targets match, Maliang numbers them on screen and pauses to ask which you mean. For example, if two cards both have a Details button, reply “2,” “the one on the right” or the option label. You can also click a numbered option in the task panel to resume. Numbers, clear directions and matching labels resolve locally. For other descriptions, the model receives your reply, the candidate list and the original frame to identify one option. **Choosing a target never authorizes a sensitive action.**
@@ -93,7 +95,7 @@ Click the brush in the menu bar or prompt, open **Settings → Permissions**, se
 
 All modes respect system permissions, block protected fields, check foreground targets and ask you to resolve ambiguity. For an unlabeled icon, Maliang can send the full screen and a 3× close-up for a second assessment. **Allow this step** approves one action and expires after **45 seconds**. If an app fails to acknowledge a press, Maliang checks the screen and avoids replaying the input.
 
-Each task uses one display for up to **12 input steps or 4 minutes**. Maliang supports single-line text entry and a small set of keys. Voice input and command execution are unsupported. Press **Esc** anywhere or click **Stop** to cancel. Annotation undo cannot reverse actions already taken in another app.
+Each task uses one display for up to **4 minutes**. The standard limit is **12 steps**. In the Simplified Chinese macOS Calculator, a single basic expression can contain up to 22 characters, with up to 24 steps including launch and equals. This requires a zero display, no masks and Smart approval or Full access. Maliang checks each prefix through Accessibility and captures the final result. Maliang supports single-line text entry and a small set of keys. Voice input and command execution are unsupported. Press **Esc** anywhere or click **Stop** to cancel. Annotation undo cannot reverse actions already taken in another app.
 
 ## Annotate and revise
 

@@ -11,6 +11,28 @@ export type Step = {
   target: string
   purpose: string
   risk: 'routine' | 'sensitive' | 'uncertain'
+  /** Internal index of a fully parsed Calculator expression, never accepted on raw clicks. */
+  keypadIndex?: number
+}
+export const expressionLimit = 22
+
+// Basic mode has no parentheses keys. Fold simple integer groups only
+// when exact, leaving the outer operation for the real Calculator.
+export function basicExpression(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 80 || /\d +\d|[\r\n]/.test(value)) return
+  let input = value.replaceAll(' ', '').replaceAll('×', '*').replaceAll('÷', '/').replaceAll('−', '-')
+  if (input.length > expressionLimit || /[\d.)]\(|\)[\d.]/.test(input)) return
+  while (input.includes('(')) {
+    const group = /\((\d+)([+*/-])(\d+)\)/.exec(input)
+    if (!group) return
+    const [, left, op, right] = group
+    const a = BigInt(left), b = BigInt(right)
+    if (op === '/' && (b === 0n || a % b !== 0n)) return
+    const result = op === '+' ? a + b : op === '-' ? a - b : op === '*' ? a * b : a / b
+    if (result < 0n) return
+    input = input.replace(group[0], String(result))
+  }
+  if (/^\d+(?:\.\d+)?(?:[+*/-]\d+(?:\.\d+)?)+$/.test(input)) return input
 }
 
 export type Choice = { kind: 'choose'; question: string; options: Step[] }
@@ -77,7 +99,7 @@ In target copy the exact visible control name in its original language when poss
 Use choose for 2 to 4 distinct visible click targets. Ask only which one to click (up to 90 characters). Give each a short distinguishing label (up to 40 characters), center and risk in reading order. Do not ask for confirmation, secrets, or instructions. Risk describes the consequence of each click, separately from ambiguity about which target is intended. The user selects one target, never a series of actions. Do not ask again about a choice already acted on.
 3. {"kind":"open_app","name":"Calendar"}
 To bring a different application to the foreground or start one required by the goal, use open_app with its exact localized or English name. The host resolves installed application names locally and verifies the activated app. Preserve the user's localized app name when known. Never guess ${windows ? 'taskbar' : 'Dock'} coordinates or send launcher shortcuts, paths, URLs or shell commands. Activation is only a navigation step. Continue the entire original goal on the new screen. Do not open unrelated apps or repeat the same switch.
-For an unspecified browser use the name "browser" for the system default. If browser is already true, continue in it unless the goal explicitly asks for a different browser. For a search without a named provider use the browser's address bar, type the exact query and press Enter once. When the search results for the query are visible and no additional task was requested, return done immediately. Ignore a loading spinner if results are already visible.
+${windows ? '' : 'On macOS, distinguish utilities that serve different roles. ColorSync Utility has a Calculator tab for entering and converting color values. Digital Color Meter samples existing screen pixels. For color conversion, use the correct utility and verify its actual tab before reporting success.\n'}For an unspecified browser use the name "browser" for the system default. If browser is already true, continue in it unless the goal explicitly asks for a different browser. For a search without a named provider use the browser's address bar, type the exact query and press Enter once. When the search results for the query are visible and no additional task was requested, return done immediately. Ignore a loading spinner if results are already visible.
 4. {"kind":"shortcut","value":"${primary}+l","purpose":"Focus the browser address bar"}
 Only when browser is true, prefer ${primary}+l to select the address bar, ${primary}+t for a new tab or ${primary}+f for Find. No other shortcuts are supported. Choose these operations as needed, never for system settings or terminal input. If the user asks to search the web, keep the exact search text from the goal. After focusing a field, use the latest focusedField coordinates for typing or Enter when they match the intended field on screen. A focused field is evidence of focus only, never of its purpose. Do not submit twice.
 5. {"kind":"web_search","engine":"bing","query":"literal search text"}
@@ -223,7 +245,7 @@ function language(config: Preferences) {
 export async function plan(
   config: Preferences, goal: string, frame: string, marks: Mark[], history: ActionStep[], signal: AbortSignal, transport: Transport,
   observation?: {
-    app: string; feedback?: string; browser?: boolean; newTextFile?: boolean; lookup?: boolean
+    app: string; feedback?: string; browser?: boolean; newTextFile?: boolean; lookup?: boolean; keypad?: boolean
     imageSize?: { width: number; height: number }
     focusedField?: { x: number; y: number; role: string }
   }, verifyOnly = false, emit?: (action: PlannedAction) => void
@@ -233,7 +255,10 @@ export async function plan(
     : planning
   const size = observation?.imageSize
   const scale = size ? `\nImage size: ${size.width} × ${size.height} pixels. Normalize all coordinates, including marks. Convert pixels with x = round(pixelX * 1000 / ${size.width}), y = round(pixelY * 1000 / ${size.height}). The middle row is y=500, bottom y=1000. Use the full height to normalize y.` : ''
-  const system = instructions + '\nWrite question, purpose and summary in ' + language(config) + '. Preserve literal input values.' + scale
+  const keypad = observation?.keypad && emit && !verifyOnly
+  const arithmetic = keypad ? `
+The active app is the system Calculator. For a fresh basic calculation on an empty display (0), prefer {"kind":"calculate","expression":"12+3*4"} instead of individual clicks. Return exactly those two keys, with no purpose, steps, explanation or extra fields. Simplify parentheses first. Supply the complete arithmetic expression using only digits, decimal points and + - * /, at most ${expressionLimit} characters. Do not include the result or equals sign. The host presses each button and equals, then returns the screen for verification. Never use this for a partial calculation, existing input, or advanced functions.` : ''
+  const system = instructions + arithmetic + '\nWrite question, purpose and summary in ' + language(config) + '. Preserve literal input values.' + scale
   const input = JSON.stringify({ goal, marks, history, ...observation })
   const stream = emit && !verifyOnly ? actionStream((raw, index) => {
     const item = decision(raw, goal)
@@ -245,6 +270,18 @@ export async function plan(
   const raw = decode(await request(config, system, input, frame, signal, transport, { structured: true, onDelta: stream?.append }))
   const first = stream?.finish(raw)
   if (first) return first
+  if (keypad && raw && typeof raw === 'object' && 'kind' in raw && raw.kind === 'calculate') {
+    const { expression: value, purpose, risk } = object(raw, ['kind', 'expression', 'purpose', 'risk'])
+    if (purpose !== undefined) text(purpose, 120)
+    if (risk !== undefined && risk !== 'routine') invalid('risk')
+    const expression = basicExpression(value)
+    if (!expression) invalid('value')
+    const clicks = Array.from(expression + '=', (target, keypadIndex): Step => ({
+      kind: 'click', target, keypadIndex, x: 0, y: 0, risk: 'routine', value: '', purpose: expression
+    }))
+    clicks.forEach(emit)
+    return clicks[0]
+  }
   try {
     return decision(raw, goal)
   } catch (error) {

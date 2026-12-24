@@ -34,6 +34,10 @@ export interface Driver {
   frontBounds(): Electron.Rectangle | null
   applications(): Application[]
   inputCount(): number
+  calculatorMatches?(pid: number, prefix: string): boolean
+  /** true means AXPress was attempted, not that the panel opened. */
+  openAbout?(pid: number): boolean
+  aboutVisible?(pid: number): boolean
   postedClick?(): boolean
   clickBlockReason?(): string
   isBrowser(): boolean
@@ -52,7 +56,7 @@ export interface Driver {
 
 // Windows isolates UI Automation in a child process because an accessibility
 // provider can block indefinitely. The macOS addon remains synchronous.
-type LocalMethods = 'watchChanges' | 'postedClick' | 'clickBlockReason'
+type LocalMethods = 'calculatorMatches' | 'openAbout' | 'aboutVisible' | 'watchChanges' | 'postedClick' | 'clickBlockReason'
 export type TaskDriver = Pick<Driver, LocalMethods> & {
   [K in Exclude<keyof Driver, LocalMethods>]: (...args: Parameters<Driver[K]>) => ReturnType<Driver[K]> | Promise<ReturnType<Driver[K]>>
 }

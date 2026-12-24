@@ -204,6 +204,7 @@
     "windowsUnavailable": "Cannot start the Windows desktop driver. Check Windows PowerShell and .NET Framework availability.",
     "unavailable": "Desktop control unavailable. Check Xcode Command Line Tools and restart Maliang.",
     "ambiguousApp": "Multiple applications match. Open the intended app manually first.",
+    "about": "About {app} · Version information",
     "opened": "{app} is in the foreground.",
     "chooseApp": "Which application should I open?",
     "appNotFound": "No installed app matched that name. Check the app name or bring it to the foreground.",

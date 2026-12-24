@@ -49,6 +49,21 @@ test('browser aliases resolve the registered HTTPS app only inside the verified 
   assert.equal(resolveApplication('browser', withDefaultBrowser([safari], safari.path, 'darwin'))[0].path, safari.path)
 })
 
+test('a trailing app descriptor is a fallback for a complete installed name only', () => {
+  const chess = { names: ['国际象棋', 'Chess'], path: '/Chess.app' }
+  const other = { names: ['国际象棋游戏'], path: '/Other.app' }
+  const maps = { names: ['地图'], path: '/Maps.app' }
+  assert.deepEqual(resolveApplication('国际象棋游戏', [chess, other]), [other])
+  assert.deepEqual(resolveApplication('国际象棋游戏', [chess]), [chess])
+  assert.deepEqual(resolveApplication('Chess app', [chess]), [chess])
+  for (const name of ['地图App', '地图应用程序', '地图软件']) {
+    assert.deepEqual(resolveApplication(name, [maps]), [maps])
+  }
+  for (const name of ['地图App设置', '我的地图软件', '/地图app', 'Chessapp', 'Chess app app']) {
+    assert.deepEqual(resolveApplication(name, [maps, chess]), [])
+  }
+})
+
 test('an explicit launch consumes only the app name and preserves compound requests', () => {
   for (const goal of ['打开浏览器搜索deepseek', '帮我打开浏览器，然后搜索deepseek']) {
     assert.deepEqual(requestedLaunch(goal), { kind: 'open_app', name: '浏览器', finishOnActivation: false })

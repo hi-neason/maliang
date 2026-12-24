@@ -107,6 +107,19 @@ test('a launch-only request works without an active window, screen capture or mo
   assert.deepEqual(captures, [])
 })
 
+test('a launch with a descriptor skips planning only for a standalone request', async () => {
+  for (const extra of ['', '，随后打开它的设置']) {
+    const sim = scenario('smart', [{ kind: 'blocked', summary: 'Settings unavailable', marks: [] }],
+      { initialPid: 0, goal: '打开地图app' + extra })
+    sim.driver.applications = () => [{ names: ['地图'], path: '/Browser.app' }]
+    const result = await sim.run()
+    assert.equal(result.kind, extra ? 'blocked' : 'done')
+    assert.deepEqual(sim.events, ['open_app'])
+    assert.equal(sim.observations.length, extra ? 1 : 0)
+    if (!extra) assert.deepEqual(sim.captures, [])
+  }
+})
+
 test('an already active app gets the same local outline without a second launch', async () => {
   const { run, events, captures } = scenario('full', [], { initialPid: 20, goal: '打开浏览器' })
   const result = await run()
@@ -114,6 +127,54 @@ test('an already active app gets the same local outline without a second launch'
   assert.equal(result.marks[0].type, 'rect')
   assert.deepEqual(events, [])
   assert.deepEqual(captures, [])
+})
+
+test('system utility aliases require the real bundle and do not end compound goals', async () => {
+  for (const [name, goal] of [
+    ['Activity Monitor', '打开mac上对标Windows任务管理器的程序。'],
+    ['System Information', '请帮我打开系统报告页面。']
+  ]) {
+    const path = '/System/Applications/Utilities/' + name + '.app'
+    for (const extra of ['', '，查看详细信息']) {
+      const sim = scenario('smart', [{ kind: 'blocked', summary: 'No details visible', marks: [] }],
+        { initialPid: 0, goal: goal.slice(0, -1) + extra })
+      sim.driver.applications = () => [{ names: [name], path }]
+      sim.driver.frontPath = () => sim.events.includes('open_app') ? path : ''
+      assert.equal((await sim.run()).kind, extra ? 'blocked' : 'done')
+      assert.equal(sim.observations.length, extra ? 1 : 0)
+    }
+    const other = scenario('smart', [], { initialPid: 0, goal })
+    other.driver.applications = () => [{ names: [name], path: '/Applications/' + name + '.app' }]
+    await assert.rejects(other.run(), { code: 'appNotFound' })
+    assert.deepEqual(other.events, [])
+  }
+})
+
+test('an already visible About panel needs no second press or screenshot', async () => {
+  const sim = scenario('always', [], { goal: '查看词典的版本' })
+  const path = '/System/Applications/Dictionary.app'
+  sim.driver.applications = () => [{ names: ['词典'], path }]
+  sim.driver.frontPath = () => path
+  sim.driver.aboutVisible = () => true
+  sim.driver.openAbout = () => assert.fail('unnecessary About press')
+  assert.equal((await sim.run()).kind, 'done')
+  assert.deepEqual(sim.events, [])
+  assert.deepEqual(sim.captures, [])
+})
+
+test('the system About panel requires approval and independent window verification', async () => {
+  for (const verified of [true, false]) {
+    const sim = scenario('always', [], { goal: '打开词典并查看版本' })
+    const path = '/System/Applications/Dictionary.app'
+    sim.driver.applications = () => [{ names: ['词典'], path }]
+    sim.driver.frontPath = () => sim.events.includes('open_app') ? path : ''
+    sim.driver.openAbout = pid => { assert.equal(pid, 20); sim.events.push('about'); return true }
+    sim.driver.aboutVisible = () => verified && sim.events.includes('about')
+    if (verified) assert.equal((await sim.run()).kind, 'done')
+    else await assert.rejects(sim.run(), { code: 'unverified' })
+    assert.deepEqual(sim.events, ['approve-open_app', 'open_app', 'approve-click', 'about'])
+    assert.deepEqual(sim.captures, [])
+  }
 })
 
 test('a moving window is outlined only after its bounds settle, without a screenshot', async () => {
@@ -432,6 +493,94 @@ test('three verified clicks share one plan and one final read, without replaying
   assert.equal((await sim.run()).kind, 'done')
   assert.deepEqual(sim.events, ['click', 'click', 'click'])
   assert.equal(sim.observations.length, 2)
+})
+
+test('a verified macOS keypad resolves symbols and digits by live button name only', async () => {
+  for (const variant of ['verified', 'lookalike', 'missing', 'renamed', 'wrongRole', 'secure']) {
+    const sim = tabs([named('3', 200), named('×', 800), named('=', 700)])
+    sim.driver.frontName = () => '计算器'
+    sim.driver.frontPath = () => variant === 'lookalike' ? '/Applications/Calculator.app' : '/System/Applications/Calculator.app'
+    const labels = ['3', '乘', '等于']
+    sim.driver.find = name => variant !== 'missing' && labels.includes(name)
+      ? [{ name, x: 240 + labels.indexOf(name) * 80, y: 300 }] : null
+    sim.driver.inspect = x => ({
+      role: variant === 'wrongRole' ? 'AXRow' : 'AXButton', app: '计算器', pid: 10, window: 'w',
+      name: variant === 'renamed' ? '4' : labels[(x - 240) / 80] ?? '1', focused: false, secure: variant === 'secure'
+    })
+    sim.driver.perform = (_, x) => { sim.events.push(String(x)); return true }
+    if (variant === 'secure') await assert.rejects(sim.run(), { code: 'secureField' })
+    else await sim.run()
+    assert.deepEqual(sim.events, variant === 'verified' ? ['240', '320', '400'] : [], variant)
+  }
+})
+
+test('a cold keypad retries an incomplete lookup locally without replaying an input', async () => {
+  const sim = tabs([named('3', 200)])
+  sim.driver.frontName = () => '计算器'
+  sim.driver.frontPath = () => '/System/Applications/Calculator.app'
+  let attempts = 0
+  sim.driver.find = name => ++attempts === 1 ? null : [{ name, x: 160, y: 300 }]
+  sim.driver.inspect = () => ({ role: 'AXButton', app: '计算器', pid: 10, window: 'w',
+    name: '3', focused: false, secure: false })
+  await sim.run()
+  assert.equal(attempts, 2)
+  assert.deepEqual(sim.events, ['click'])
+  assert.equal(sim.observations.length, 2)
+})
+
+test('one validated expression can span more than 12 button presses only in Calculator', async () => {
+  const expression = '12+34*56-78/9'
+  const keys = Array.from('12加34乘56减78除9等')
+  const labels = [...new Set(keys.map(k => k === '等' ? '等于' : k))]
+  for (const mode of ['valid', 'foreign', 'missing', 'tooLong', 'invalid', 'changed']) {
+    const proposal = { kind: 'calculate', expression: mode === 'tooLong' ? '1+'.repeat(13) + '2'
+      : mode === 'invalid' ? '1+2;open()' : expression }
+    const sim = scenario('smart', [proposal, proposal], { goal: '用计算器计算 ' + expression })
+    sim.driver.calculatorMatches = () => true
+    sim.driver.frontName = () => '计算器'
+    sim.driver.frontPath = () => mode === 'foreign' ? '/Applications/Calculator.app' : '/System/Applications/Calculator.app'
+    sim.driver.find = name => mode === 'missing' && name === '乘' ? []
+      : [{ name, x: 80 + labels.indexOf(name) * 44, y: 300 }]
+    sim.driver.inspect = x => ({ pid: 10, role: 'AXButton', app: '计算器', name: labels[(x - 80) / 44],
+      window: mode === 'changed' && sim.events.length === 3 ? 'other' : 'main', focused: false, secure: false })
+    sim.driver.perform = (_, x) => { sim.events.push(labels[(x - 80) / 44]); return true }
+    if (mode === 'valid') {
+      // Returning the proposal again after dispatch must never start it over.
+      await assert.rejects(sim.run())
+      assert.equal(sim.events.join(''), '12加34乘56减78除9等于')
+    } else {
+      await assert.rejects(sim.run())
+      assert.equal(sim.events.join(''), mode === 'missing' ? '12加34' : mode === 'changed' ? '12加' : '', mode)
+    }
+  }
+})
+
+test('a keypad batch verifies each prefix locally and stops if it is not reflected', async () => {
+  for (const failAt of ['', '11+', 'never']) {
+    const proposal = { kind: 'calculate', expression: '11+2' }
+    const sim = scenario('smart', [proposal, failAt === '' ? proposal : done], { goal: '用计算器计算11+2' })
+    const labels = ['1', '加', '2', '等于']
+    sim.driver.frontName = () => '计算器'
+    sim.driver.frontPath = () => '/System/Applications/Calculator.app'
+    sim.driver.find = name => [{ name, x: 80 + labels.indexOf(name) * 50, y: 200 }]
+    sim.driver.inspect = x => ({ pid: 10, role: 'AXButton', app: '计算器', name: labels[(x - 80) / 50],
+      window: 'main', focused: false, secure: false })
+    const capturesAtPress: number[] = []
+    sim.driver.perform = (_, x) => {
+      capturesAtPress.push(sim.captures.length)
+      sim.events.push(labels[(x - 80) / 50])
+      return true
+    }
+    sim.driver.calculatorMatches = (_, prefix) => prefix !== failAt
+    if (failAt === 'never') {
+      assert.equal((await sim.run()).kind, 'done')
+      assert.equal(sim.events.join(''), '11加2等于')
+      assert.deepEqual(capturesAtPress, [2, 2, 2, 2, 2])
+    } else {
+      await assert.rejects(sim.run())
+      assert.equal(sim.events.join(''), failAt ? '11加' : '')
+    }
+  }
 })
 
 test('a stale window, missing match or ambiguous match invalidates remaining clicks', async () => {

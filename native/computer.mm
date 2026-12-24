@@ -595,8 +595,13 @@ static NSArray *lookupAttributes(id element, NSArray *keys, LookupClock::time_po
     AXValueRef item = (__bridge AXValueRef)values[i];
     if (CFGetTypeID(item) != AXValueGetTypeID() || AXValueGetType(item) != kAXValueTypeAXError) continue;
     AXError error;
-    if (!AXValueGetValue(item, kAXValueTypeAXError, &error) ||
-        (error != kAXErrorAttributeUnsupported && error != kAXErrorNoValue)) return nil;
+    if (!AXValueGetValue(item, kAXValueTypeAXError, &error)) return nil;
+    // Some SwiftUI buttons advertise AXSubrole but return kAXErrorFailure.
+    // Tolerate only this optional attribute during enumeration. Fields and
+    // the independent hit test before dispatch still require a clean read.
+    bool missingButtonSubrole = error == kAXErrorFailure && [keys[i] isEqual:@"AXSubrole"] &&
+                                [keys.firstObject isEqual:@"AXRole"] && [values.firstObject isEqual:@"AXButton"];
+    if (error != kAXErrorAttributeUnsupported && error != kAXErrorNoValue && !missingButtonSubrole) return nil;
     result[i] = NSNull.null;
   }
   return result;
@@ -921,11 +926,168 @@ static napi_value perform(napi_env env, napi_callback_info info) {
 
 // Sample only during planning and external activation, when Maliang emits no
 // events. Do not compare counters across our own shortcuts or user approvals.
-static napi_value inputCount(napi_env env, napi_callback_info) {
+static uint32_t inputSerial() {
   uint32_t count = 0;
   for (CGEventType type : {kCGEventKeyDown, kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown})
     count += CGEventSourceCounterForEventType(kCGEventSourceStateHIDSystemState, type);
-  return integer(env, static_cast<int32_t>(count));
+  return count;
+}
+
+static napi_value inputCount(napi_env env, napi_callback_info) {
+  return integer(env, static_cast<int32_t>(inputSerial()));
+}
+
+// Compare a proposed keypad prefix locally. Inspect only the static display
+// inside Calculator's standard input view. No values are returned to JS.
+static napi_value calculatorMatches(napi_env env, napi_callback_info info) {
+  @autoreleasepool {
+    napi_value args[2];
+    size_t count = 2;
+    int32_t pid = 0;
+    NSRunningApplication *active = foreground();
+    if (napi_get_cb_info(env, info, &count, args, nullptr, nullptr) != napi_ok || count != 2 ||
+        napi_get_value_int32(env, args[0], &pid) != napi_ok || pid <= 0 || active.processIdentifier != pid ||
+        ![active.bundleIdentifier isEqual:@"com.apple.calculator"] ||
+        ![active.bundleURL.URLByResolvingSymlinksInPath.path isEqual:@"/System/Applications/Calculator.app"] ||
+        !AXIsProcessTrusted()) return boolean(env, false);
+    NSString *prefix = argument(env, args[1]);
+    if (!prefix || prefix.length > 22) return boolean(env, false);
+    NSString *expected = prefix.length ? prefix : @"0";
+    expected = [expected stringByReplacingOccurrencesOfString:@"*" withString:@"×"];
+    expected = [expected stringByReplacingOccurrencesOfString:@"/" withString:@"÷"];
+    expected = [expected stringByReplacingOccurrencesOfString:@"−" withString:@"-"];
+    auto deadline = LookupClock::now() + std::chrono::milliseconds(65);
+    id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    if (!withinBudget(app, deadline)) return boolean(env, false);
+    id window = readAttribute(app, kAXFocusedWindowAttribute);
+    if (!ownedBy(window, pid)) return boolean(env, false);
+    NSMutableArray *nodes = [NSMutableArray arrayWithObject:window];
+    for (NSUInteger i = 0; i < nodes.count; ++i) {
+      id node = nodes[i];
+      if (!withinBudget(node, deadline)) break;
+      CFArrayRef raw = nullptr;
+      AXError error = AXUIElementCopyAttributeValues(ax(node), kAXChildrenAttribute, 0, 40, &raw);
+      NSArray *items = CFBridgingRelease(raw);
+      if (error != kAXErrorSuccess) continue;
+      for (id child in items) {
+        if (!ownedBy(child, pid) || !withinBudget(child, deadline)) return boolean(env, false);
+        NSString *role = textAttribute(child, kAXRoleAttribute);
+        if ([role isEqual:@"AXGroup"] || [role isEqual:@"AXSplitGroup"]) {
+          if (nodes.count >= 24) return boolean(env, false);
+          [nodes addObject:child];
+        }
+        if (![role isEqual:@"AXScrollArea"] ||
+            ![textAttribute(child, kAXIdentifierAttribute) isEqual:@"StandardInputView"]) continue;
+        NSArray *labels = readAttribute(child, kAXChildrenAttribute);
+        if (![labels isKindOfClass:NSArray.class] || labels.count != 1) return boolean(env, false);
+        id label = labels.firstObject;
+        if (!ownedBy(label, pid) || !withinBudget(label, deadline) ||
+            ![textAttribute(label, kAXRoleAttribute) isEqual:@"AXStaticText"]) return boolean(env, false);
+        NSString *value = textAttribute(label, kAXValueAttribute);
+        value = [value stringByReplacingOccurrencesOfString:@"\u200e" withString:@""];
+        if ([value containsString:@","] &&
+            [value rangeOfString:@",(?![0-9]{3}([^0-9]|$))" options:NSRegularExpressionSearch].location != NSNotFound)
+          return boolean(env, false);
+        value = [value stringByReplacingOccurrencesOfString:@"," withString:@""];
+        return boolean(env, [value isEqual:expected] && withinBudget(app, deadline) &&
+                       sameElement(window, readAttribute(app, kAXFocusedWindowAttribute)) &&
+                       foreground().processIdentifier == pid);
+      }
+    }
+    return boolean(env, false);
+  }
+}
+
+// Only the first item of a system app's own application menu is eligible.
+// No caller-provided title, menu path, selector or key sequence is accepted.
+static NSRunningApplication *aboutOwner(napi_env env, napi_callback_info info) {
+  napi_value arg;
+  size_t count = 1;
+  int32_t pid = 0;
+  if (napi_get_cb_info(env, info, &count, &arg, nullptr, nullptr) != napi_ok || count != 1 ||
+      napi_get_value_int32(env, arg, &pid) != napi_ok || pid <= 0 || pid == getpid() || !AXIsProcessTrusted()) return nil;
+  NSRunningApplication *active = foreground();
+  NSString *path = active.bundleURL.URLByResolvingSymlinksInPath.path;
+  if (active.processIdentifier != pid || !active.localizedName.length || ![active.bundleIdentifier hasPrefix:@"com.apple."] ||
+      ![path.pathExtension isEqual:@"app"] || ![@[@"/System/Applications", @"/System/Applications/Utilities"]
+          containsObject:path.stringByDeletingLastPathComponent]) return nil;
+  return active;
+}
+
+static bool aboutLabel(NSString *label, NSString *name) {
+  return [label isEqual:[@"About " stringByAppendingString:name]] ||
+         [label isEqual:[@"关于" stringByAppendingString:name]] ||
+         [label isEqual:[NSString stringWithFormat:@"关于“%@”", name]];
+}
+
+static napi_value openAbout(napi_env env, napi_callback_info info) {
+  @autoreleasepool {
+    pending = nil;
+    auto serial = inputSerial();
+    NSRunningApplication *active = aboutOwner(env, info);
+    if (!active) return boolean(env, false);
+    pid_t pid = active.processIdentifier;
+    id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    auto deadline = LookupClock::now() + std::chrono::milliseconds(250);
+    if (!withinBudget(app, deadline)) return boolean(env, false);
+    id source = readAttribute(app, kAXFocusedWindowAttribute);
+    id current = readAttribute(app, kAXMenuBarAttribute);
+    if (!ownedBy(source, pid) || !ownedBy(current, pid)) return boolean(env, false);
+    for (NSString *role in @[@"AXMenuBarItem", @"AXMenu", @"AXMenuItem"]) {
+      if (!withinBudget(current, deadline)) return boolean(env, false);
+      CFArrayRef raw = nullptr;
+      AXError error = AXUIElementCopyAttributeValues(ax(current), kAXChildrenAttribute,
+        [role isEqual:@"AXMenuBarItem"] ? 1 : 0, 1, &raw);
+      NSArray *items = CFBridgingRelease(raw);
+      current = items.firstObject;
+      if (error != kAXErrorSuccess || !ownedBy(current, pid) || !withinBudget(current, deadline) ||
+          ![textAttribute(current, kAXRoleAttribute) isEqual:role]) return boolean(env, false);
+    }
+    if (!aboutLabel(textAttribute(current, kAXTitleAttribute), active.localizedName) ||
+        ![readAttribute(current, kAXEnabledAttribute) isEqual:@YES] ||
+        !sameElement(source, readAttribute(app, kAXFocusedWindowAttribute)) ||
+        !ready(pid) || inputSerial() != serial || LookupClock::now() >= deadline) return boolean(env, false);
+    // A timeout can still mean the press landed. Never repeat it.
+    AXUIElementPerformAction(ax(current), kAXPressAction);
+    return boolean(env, true);
+  }
+}
+
+static napi_value aboutVisible(napi_env env, napi_callback_info info) {
+  @autoreleasepool {
+    NSRunningApplication *active = aboutOwner(env, info);
+    if (!active) return boolean(env, false);
+    pid_t pid = active.processIdentifier;
+    id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    auto deadline = LookupClock::now() + std::chrono::milliseconds(100);
+    if (!withinBudget(app, deadline)) return boolean(env, false);
+    id panel = readAttribute(app, kAXFocusedWindowAttribute);
+    if (!ownedBy(panel, pid) || !withinBudget(panel, deadline) ||
+        ![textAttribute(panel, kAXSubroleAttribute) isEqual:@"AXDialog"] ||
+        ![textAttribute(panel, kAXRoleAttribute) isEqual:@"AXWindow"]) return boolean(env, false);
+    bool failed = false;
+    NSString *title = textAttribute(panel, kAXTitleAttribute, &failed);
+    NSString *name = active.localizedName;
+    if (failed || (title.length && !aboutLabel(title, name) && ![title isEqual:name])) return boolean(env, false);
+    // A previously open About dialog can be raised again. Inspect only
+    // direct static captions, and still require both app name and version.
+    // No document, editor, generic window list or caption leaves this process.
+    CFArrayRef raw = nullptr;
+    AXError status = AXUIElementCopyAttributeValues(ax(panel), kAXChildrenAttribute, 0, 24, &raw);
+    NSArray *items = CFBridgingRelease(raw);
+    if (status != kAXErrorSuccess) return boolean(env, false);
+    bool named = false, versioned = false;
+    for (id item in items) {
+      if (!ownedBy(item, pid) || !withinBudget(item, deadline)) return boolean(env, false);
+      if (![textAttribute(item, kAXRoleAttribute) isEqual:@"AXStaticText"]) continue;
+      NSString *value = textAttribute(item, kAXValueAttribute);
+      named |= [value isEqual:name];
+      versioned |= [value rangeOfString:@"^(Version|版本)\\s*[0-9]+" options:NSRegularExpressionSearch].location != NSNotFound;
+      if (named && versioned) break;
+    }
+    return boolean(env, named && versioned && sameElement(panel, readAttribute(app, kAXFocusedWindowAttribute)) &&
+                        foreground().processIdentifier == pid);
+  }
 }
 
 // Ask Launch Services which apps handle HTTPS. This does not open a URL.
@@ -1080,6 +1242,9 @@ NAPI_MODULE_INIT() {
       {"clickBlockReason", nullptr, clickBlockReason, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"postedClick", nullptr, postedClick, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"inputCount", nullptr, inputCount, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"calculatorMatches", nullptr, calculatorMatches, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"openAbout", nullptr, openAbout, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"aboutVisible", nullptr, aboutVisible, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"isBrowser", nullptr, isBrowser, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"openSearch", nullptr, openSearch, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"shortcut", nullptr, shortcut, nullptr, nullptr, nullptr, napi_default, nullptr},

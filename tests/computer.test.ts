@@ -3,7 +3,7 @@ import test from 'node:test'
 import { defaultAppearance, resolveApprovalMode, type Preferences } from '../src/shared'
 import { choiceIndex, matchingControls, needsInterpretation } from '../src/main/computer/choices'
 import { activateApplication, resolveApplication, searchName } from '../src/main/computer/launch'
-import { identify, interpretChoice, plan, type Step } from '../src/main/computer/planner'
+import { basicExpression, identify, interpretChoice, plan, type Step } from '../src/main/computer/planner'
 import { applyApprovalMode, assess, type Assessment } from '../src/main/computer/policy'
 import type { Target } from '../src/main/computer/driver'
 
@@ -11,6 +11,16 @@ const config: Preferences = {
   ...defaultAppearance, language: 'en', approvalMode: 'smart', model: 'vision', apiKey: '', baseUrl: 'https://example.org/v1'
 }
 const goal = 'Open Settings'
+test('basic keypad notation folds only exact integer groups without changing precedence', () => {
+  assert.equal(basicExpression('20/(80-60)'), '20/20')
+  assert.equal(basicExpression('3 × (7 + 2) / (6 ÷ 2)'), '3*9/3')
+  assert.equal(basicExpression('8/((7-3)*2)'), '8/8')
+  assert.equal(basicExpression('1.5−2*3'), '1.5-2*3')
+  for (const bad of ['3(1+2)', '(1+2)4', '4/(1/3)', '4/(1-3)', '5+(4/0)', '2+3\n', '1 2+3',
+    '1+2=3', '2+sin(1)', '4/(2+)', '3+4;cmd', '(3+2)', '1+'.repeat(12)+'3']) {
+    assert.equal(basicExpression(bad), undefined, bad)
+  }
+})
 const click: Step = {
   kind: 'click', x: 100, y: 70, value: '', target: 'Settings', purpose: goal, risk: 'routine'
 }

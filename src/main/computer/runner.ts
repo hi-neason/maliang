@@ -11,10 +11,11 @@ import type { TaskTrace } from './taskLog'
 import { captureImage, encodeFrame, startTaskCapture } from '../capture'
 import type { Transport } from '../vision'
 import { getDriver, type ChangeWatch, type Driver, type Target } from './driver'
+import { requestedAbout, showAbout, supportsAbout } from './about'
 import { searchURL } from './web'
-import { matchingControls } from './choices'
+import { calculatorKey, matchingControls } from './choices'
 import { activateApplication, requestedLaunch, resolveApplication, searchName, withDefaultBrowser } from './launch'
-import { identify, interpretChoice, InvalidCompletion, InvalidDecision, plan, UnsupportedKey, type ActionStep, type Decision, type OpenApp, type Step } from './planner'
+import { expressionLimit, identify, interpretChoice, InvalidCompletion, InvalidDecision, plan, UnsupportedKey, type ActionStep, type Decision, type OpenApp, type Step } from './planner'
 import { applyApprovalMode, assess, hasLabel, iconThreshold, isEditor, requestsNewTextFile, restrictedApp, type Assessment, type Denial } from './policy'
 
 export class TaskError extends Error {
@@ -42,6 +43,7 @@ interface TaskOptions {
 }
 
 const limit = 12
+const calculatorPath = '/System/Applications/Calculator.app'
 const pixel = (n: number, length: number) => Math.min(length - 1, Math.round(n * length / 1000))
 
 function patch(image: NativeImage, step: Step, w: number, h: number) {
@@ -418,6 +420,31 @@ async function execute(options: TaskOptions, host: typeof runtime, task: TaskRes
   }
 
   await uncover()
+  const about = driver.openAbout && driver.aboutVisible && requestedAbout(goal)
+  if (about) {
+    const matches = await matchingApps(about)
+    if (matches.length === 1 && supportsAbout(matches[0].path)) {
+      if (!host.trusted()) throw new TaskError('access')
+      await launch({ kind: 'open_app', name: about }, initial, matches, 'local')
+      await uncover()
+      const label = t.about.replace('{app}', () => about)
+      if (!driver.aboutVisible?.(pid)) {
+        const current: TaskStatus = { ...initial, step: history.length + 1, app: about, kind: 'click', target: label }
+        await approveTool(current)
+        present({ ...current, phase: 'executing' })
+        await uncover()
+        log('dispatch', { action: 'click', source: 'local' })
+        const result = await showAbout(driver, pid, matches[0].path, signal)
+        log('dispatched', { action: 'click', source: 'local', result: result === 'unverified' ? result : result === 'verified' })
+        if (result !== 'verified') throw new TaskError(result)
+      }
+      const panel = await settledWindow()
+      await checkFocus()
+      if (!panel || !driver.aboutVisible?.(pid)) throw new TaskError('unverified')
+      log('verify', { source: 'local', result: 'ok' })
+      return { kind: 'done' as const, summary: label, marks: [windowEvidence(panel, bounds, label)], gaps: [] }
+    }
+  }
   const explicit = requestedLaunch(goal)
   if (explicit) {
     const matches = await matchingApps(explicit.name)
@@ -455,6 +482,10 @@ async function execute(options: TaskOptions, host: typeof runtime, task: TaskRes
   let ahead: { hands: number; app: string; browser: boolean } | undefined
   async function beginPlan(app: string, browser: boolean) {
     const focus = pid ? await focusedField() : undefined
+    const keypad = app === '计算器' && config.approvalMode !== 'always' && !misses && !masks.length &&
+      (history.length === 0 || (history.length === 1 && history[0].kind === 'open_app')) &&
+      /计算器|\bcalculator\b/i.test(goal) && await driver.frontPath() === calculatorPath &&
+      driver.calculatorMatches?.(pid, '')
     plannedWindow = pid ? await driver.frontBounds() : null
     await checkFocus()
     const imageUrl = encodeFrame(frame, 80)
@@ -464,7 +495,7 @@ async function execute(options: TaskOptions, host: typeof runtime, task: TaskRes
     return startQueue(signal, async (local, emit) => {
       try {
         const result = await plan(config, goal, imageUrl, marks, history, local, trackedTransport('planner', id),
-          { app, feedback, browser, focusedField: focus, imageSize: frame.getSize(), ...(newTextFile && { newTextFile }),
+          { app, feedback, browser, focusedField: focus, imageSize: frame.getSize(), ...(keypad && { keypad: true }), ...(newTextFile && { newTextFile }),
             ...(lookup && { lookup: true }) },
           verifyOnly, emit)
         log('response', { step, plan: id, result: 'ok', durationMs: performance.now() - started })
@@ -610,8 +641,10 @@ async function execute(options: TaskOptions, host: typeof runtime, task: TaskRes
     // An unacknowledged native press can have taken effect. Only a final observation
     // is permitted now, even in full access mode.
     if (verifyOnly) throw new TaskError('unverified')
-    if (history.length >= limit) throw new TaskError('limit')
-    const current = { ...initial, app, step: history.length + 1 }
+    const expression = decision.kind === 'click' && decision.keypadIndex !== undefined
+    const budget = expression ? expressionLimit + 2 : limit // optional launch and final equals
+    if (history.length >= budget) throw new TaskError('limit')
+    const current = { ...initial, app, step: history.length + 1, limit: budget }
     const last = history.at(-1)
     const active = task.queue
     async function replan(rejected?: Step, latest?: NativeImage, reason: 'targetChanged' | 'obscured' = 'targetChanged') {
@@ -708,15 +741,39 @@ async function execute(options: TaskOptions, host: typeof runtime, task: TaskRes
       continue
     }
     let candidates: Step[] = []
+    let keypadKey: string | undefined
     if (decision.kind === 'choose') candidates = decision.options
-    else if (decision.kind === 'click') candidates = matchingControls(decision, bounds, await driver.find(decision.target))
+    else if (decision.kind === 'click') {
+      if (app === '计算器' && await driver.frontPath() === calculatorPath) {
+        keypadKey = calculatorKey(decision.target)
+      }
+      if (expression && (!keypadKey || (decision.keypadIndex !== 0 && !previous))) throw new TaskError('targetChanged')
+      const target = keypadKey ?? decision.target
+      let hits = await driver.find(target)
+      // A newly opened window can exceed the first AX traversal budget.
+      // Retry only an incomplete read, never a press or an ambiguous result.
+      if (keypadKey && hits === null) {
+        await pause(25)
+        await checkFocus()
+        if (await driver.inputCount() !== handsBeforePlan) throw new TaskError('interrupted')
+        hits = await driver.find(target)
+      }
+      candidates = matchingControls({ ...decision, target }, bounds, hits)
+    }
     await checkFocus()
+    // A keypad press is identified by one live button, never by the
+    // estimated position of an adjacent key or a partial AX traversal.
+    if (keypadKey && candidates.length !== 1) {
+      log('guard', { reason: candidates.length ? 'ambiguousTarget' : 'missingTarget', matches: candidates.length })
+      await replan()
+      continue
+    }
     let step: Step
     if (previous) {
       // Predicted coordinates never authorize the next click. Rebind to a
       // unique live name or to the same editor that just acquired focus.
       if (decision.kind === 'click' && candidates.length === 1 && last?.kind === 'click' &&
-          last.target !== decision.target && !isEditor(previous.target.role)) {
+          (expression || last.target !== decision.target) && !isEditor(previous.target.role)) {
         step = candidates[0]
       } else if (decision.kind === 'type' && previous.target.identity && isEditor(previous.target.role)) {
         let field = await focusedField()
@@ -768,15 +825,19 @@ async function execute(options: TaskOptions, host: typeof runtime, task: TaskRes
           original.pid !== live.pid || original.name !== live.name)) throw new TaskError('targetChanged', { number: current.step, kind: step.kind })
     } else {
       if (decision.kind === 'choose') throw new TaskError('failed')
-      // Never move to a distant namesake based only on a text match.
+      // Outside the verified keypad, a distant namesake is insufficient.
       const exact = candidates[0]
-      step = exact && Math.hypot(exact.x - decision.x, exact.y - decision.y) < 45 ? exact : decision
+      step = exact && (keypadKey || Math.hypot(exact.x - decision.x, exact.y - decision.y) < 45) ? exact : decision
     }
 
     // Navigation can move the focused field. A new coordinate alone cannot
     // justify resubmitting Enter while the browser is loading the result.
     const browserEnter = browser && step.kind === 'key' && step.value === 'enter'
-    if (last && 'x' in last && step.kind !== 'scroll' && last.kind === step.kind &&
+    // Consecutive equal digits are deliberate only within the same validated
+    // expression, after a verified change and a fresh unique button lookup.
+    const nextDigit = expression && previous && last?.kind === 'click' && last.keypadIndex !== undefined &&
+      step.keypadIndex === last.keypadIndex + 1 && /^[0-9]$/.test(step.target) && last.target === step.target
+    if (!nextDigit && last && 'x' in last && step.kind !== 'scroll' && last.kind === step.kind &&
         last.value === step.value && (browserEnter || Math.hypot(step.x - last.x, step.y - last.y) < 10)) {
       log('guard', { reason: 'repeatedInput', action: step.kind, x: step.x, y: step.y, misses: misses + 1 })
       if (++misses > 1) throw new TaskError('duplicate')
@@ -820,6 +881,10 @@ async function execute(options: TaskOptions, host: typeof runtime, task: TaskRes
       continue
     }
     const initialVerdict = assess(goal, step, target)
+    if (keypadKey && !target.secure && (target.role !== 'AXButton' || target.name !== keypadKey)) {
+      await replan()
+      continue
+    }
     if (active.batch && (initialVerdict === 'confirm' || (initialVerdict === 'allow' && step.kind === 'click' && !isEditor(target.role) &&
         (!hasLabel(target.name) || target.name !== step.target)))) {
       log('guard', { reason: 'unsafeBatch', result: initialVerdict })
@@ -896,6 +961,9 @@ async function execute(options: TaskOptions, host: typeof runtime, task: TaskRes
     }
     // Native perform consumes and rechecks the inspected target exactly once.
     active.check()
+    if (step.keypadIndex !== undefined && !driver.calculatorMatches?.(pid, step.purpose.slice(0, step.keypadIndex))) {
+      throw new TaskError('targetChanged')
+    }
     notification = task.watch?.version() ?? 0
     const focusEditor = active.batch && active.more && step.kind === 'click' && isEditor(target.role)
     const action = { number: current.step, kind: step.kind }
@@ -950,6 +1018,25 @@ async function execute(options: TaskOptions, host: typeof runtime, task: TaskRes
     if (step.kind === 'click') {
       present({ ...status, phase: 'executing' }, step)
       await uncover(true)
+    }
+
+    // A matching display prefix is stronger evidence than a button repaint.
+    // Only the result after '=' needs a fresh screenshot for the next plan.
+    if (step.keypadIndex !== undefined && !verifyOnly && active.more && step.keypadIndex < step.purpose.length) {
+      const expected = step.purpose.slice(0, step.keypadIndex + 1)
+      let matched = false
+      for (const ms of [0, 20, 50, 100, 200]) {
+        if (ms) await pause(ms)
+        await checkFocus()
+        if (await driver.inputCount() !== handsAfter) throw new TaskError('interrupted')
+        if (driver.calculatorMatches?.(pid, expected)) { matched = true; break }
+      }
+      log('effect', { step: current.step, action: step.kind, source: 'local', changed: matched,
+        durationMs: performance.now() - dispatchStart })
+      if (!matched) throw new TaskError('unverified', action)
+      noEffect = false
+      continuation = { target, hands: handsAfter, at: performance.now() }
+      continue
     }
 
     // Reuse the first changed frame for planning. A slow app gets more time,

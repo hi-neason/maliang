@@ -205,6 +205,7 @@
     "windowsUnavailable": "无法启动 Windows 桌面驱动，请检查 Windows PowerShell 和 .NET Framework 是否可用。",
     "unavailable": "暂时无法操作桌面，请检查 Xcode 命令行工具并重启马良。",
     "ambiguousApp": "找到多个同名应用，请先手动打开目标应用。",
+    "about": "关于{app} · 版本信息",
     "opened": "{app} 已在前台。",
     "chooseApp": "要打开哪个应用？",
     "appNotFound": "没找到与该名称匹配的本机应用，请核对应用名或先将它切到前台。",

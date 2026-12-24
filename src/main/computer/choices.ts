@@ -7,6 +7,17 @@ import type { Step } from './planner'
 const ordinal = new RegExp(terms.ordinal, 'iu')
 const normalize = (text: string) => text.normalize('NFKC').toLowerCase().trim()
 
+// The Simplified Chinese macOS Calculator exposes spoken button names
+// through AXDescription, while the screen shows mathematical symbols.
+const keypad = new Map([
+  ['+', '加'], ['−', '减'], ['-', '减'], ['×', '乘'], ['*', '乘'], ['÷', '除'],
+  ['/', '除'], ['=', '等于'], ['.', '点'], ['%', '百分比']
+])
+
+export function calculatorKey(target: string) {
+  return /^[0-9]$/.test(target) ? target : keypad.get(target)
+}
+
 // Use the model's proposed control label to query the live accessibility tree.
 // A partial traversal or an off-screen result cannot resolve ambiguity.
 export function matchingControls(step: Step, bounds: Rectangle, hits: ReturnType<Driver['find']>): Step[] {
