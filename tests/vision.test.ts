@@ -9,6 +9,86 @@ const run = () => annotate(config, 'Mark the date', image, new AbortController()
 const reply = (content: string) => Response.json({ choices: [{ message: { content } }] })
 const flash = { ...config, baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-v4-flash' }
 
+const event = (content: string) => 'data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content } }] }) + '\r\n\r\n'
+const stream = (transport: Transport, onDelta: (text: string) => void, signal = new AbortController().signal) =>
+  request(flash, 'Plan', 'Test', image, signal, transport, { structured: true, onDelta })
+
+test('streaming emits incremental UTF-8 text before completion, skipping keepalives, reasoning and usage', async () => {
+  const pieces: string[] = []
+  const encoder = new TextEncoder()
+  let controller!: ReadableStreamDefaultController<Uint8Array>
+  const body = new ReadableStream<Uint8Array>({ start(c) { controller = c } })
+  const result = stream(async (_, init) => {
+    const sent = JSON.parse(String(init.body))
+    assert.equal(sent.stream, true)
+    assert.deepEqual(sent.thinking, { type: 'disabled' })
+    assert.deepEqual(sent.response_format, { type: 'json_object' })
+    return new Response(body, { headers: { 'Content-Type': 'text/event-stream' } })
+  }, piece => pieces.push(piece))
+  const first = ': keep-alive\n\ndata: {"choices":[{"delta":{"reasoning_content":"hidden"}}]}\n\n' + event('搜')
+  for (const byte of encoder.encode(first)) controller.enqueue(Uint8Array.of(byte))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(pieces, ['搜'])
+  controller.enqueue(encoder.encode(event('索') + 'data: {"choices":[],"usage":{}}\n\ndata: [DONE]\n\n'))
+  assert.equal(await result, '搜索')
+  assert.deepEqual(pieces, ['搜', '索'])
+})
+
+test('plain JSON works with streaming requested and only explicit stream rejection retries without streaming', async () => {
+  for (const unsupported of [false, true]) {
+    const attempts: boolean[] = []
+    const pieces: string[] = []
+    const result = await stream(async (_, init) => {
+      const sent = JSON.parse(String(init.body))
+      attempts.push(sent.stream)
+      if (unsupported && sent.stream) return Response.json({ error: { message: 'Streaming is not supported' } }, { status: 400 })
+      return reply('{"actions":[]}')
+    }, piece => pieces.push(piece))
+    assert.deepEqual(attempts, unsupported ? [true, false] : [true])
+    assert.deepEqual(pieces, [])
+    assert.equal(result, '{"actions":[]}')
+  }
+  let calls = 0
+  await assert.rejects(stream(async () => {
+    calls++
+    return new Response('unsupported image', { status: 422 })
+  }, () => assert.fail()), { key: 'rejected' })
+  assert.equal(calls, 1)
+})
+
+test('truncated, filtered, malformed and oversized streams never restart after any delta', async () => {
+  for (const tail of ['', 'data: secret\n\n', 'data: {"error":{"message":"secret"}}\n\n',
+    'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n', 'x'.repeat(130 * 1024)]) {
+    let calls = 0
+    const pieces: string[] = []
+    await assert.rejects(stream(async () => {
+      calls++
+      return new Response(event('first') + tail)
+    }, piece => pieces.push(piece)), { key: tail.length > 128 * 1024 ? 'tooLarge' : 'invalidReply' })
+    assert.equal(calls, 1)
+    if (tail.length <= 128 * 1024) assert.deepEqual(pieces, ['first'])
+  }
+})
+
+test('cancelling an active stream prevents later deltas in the same packet from reaching the planner', async () => {
+  const user = new AbortController()
+  const pieces: string[] = []
+  await assert.rejects(stream(async () => new Response(event('first') + event('second') + 'data: [DONE]\n\n'),
+    piece => { pieces.push(piece); user.abort() }, user.signal), { key: 'cancelled' })
+  assert.deepEqual(pieces, ['first'])
+})
+
+test('aborting a waiting planner closes a stalled response even if the transport ignores the signal', async () => {
+  const user = new AbortController()
+  let cancelled = false
+  const result = stream(async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode(event('first'))) },
+    cancel() { cancelled = true }
+  })), () => setImmediate(() => user.abort()), user.signal)
+  await assert.rejects(result, { key: 'cancelled' })
+  assert.equal(cancelled, true)
+})
+
 test('only structured requests on official DeepSeek V4 Flash use fast JSON mode and the longer deadline', async t => {
   const timeout = t.mock.method(AbortSignal, 'timeout', () => new AbortController().signal)
   const signal = new AbortController().signal

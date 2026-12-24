@@ -12,6 +12,7 @@ import { runComputerTask, TaskError } from './computer/runner'
 import type { Step } from './computer/planner'
 import { defaultAppearance, isMask, promptOverhang, type Action, type AgentCursor, type LabelGap, type Mark, type Preferences, type PanelState, type TaskStatus, type TargetPoint, type View } from '../shared'
 import { annotate, testConnection } from './vision'
+import { prepareMacStream } from './macStream'
 import { capture, PermissionError } from './capture'
 import { load, preferences, save, systemLanguage } from './config'
 import { messages, resolveLanguage } from '../i18n'
@@ -374,9 +375,12 @@ async function runTask(text: string) {
     y: Math.max(0, Math.min(1000, (origin.y - target.bounds.y) * 1000 / target.bounds.height))
   }
   let sequence = 0
-  const hideControls = () => {
+  let pointing = false
+  const hideControls = (keepCursor = false) => {
     focusOwner?.restore()
     panel.hide()
+    if (keepCursor && pointing) return
+    pointing = false
     if (masks.length) draw(masks)
     else overlay.hide()
   }
@@ -389,9 +393,15 @@ async function runTask(text: string) {
       const phase = status.phase === 'confirm' ? 'confirm' : status.phase === 'executing' ? 'click' : 'move'
       draw(masks, [], undefined, { x, y, phase, from: previous, sequence: ++sequence })
       previous = { x, y }
+      pointing = true
       overlay.showInactive()
-    } else if (masks.length) draw(masks)
-    else overlay.hide()
+      // Preview/pulse run independently of dispatch. Never flash a status
+      // window for a single frame between two local inputs.
+      if (status.phase === 'preview' || status.phase === 'executing') return
+    } else if (!pointing) {
+      if (masks.length) draw(masks)
+      else overlay.hide()
+    }
     show('task', status.phase === 'confirm', point ? [point] : [])
   }
   let animate: number[] = []
@@ -606,6 +616,7 @@ async function start() {
   // Observe external app activation before the user summons the prompt.
   if (mac && state.computerAvailable && process.env.ELECTRON_RENDERER_URL && systemPreferences.isTrustedAccessibilityClient(false)) {
     void getDriver().catch(() => {})
+    void prepareMacStream()
   }
   initialized = true
   show(config ? 'prompt' : 'settings')

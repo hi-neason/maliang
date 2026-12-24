@@ -79,19 +79,21 @@ function ChoicePins({ targets, size }: { targets: TargetPoint[]; size: Size }) {
 
 function AgentPointer({ cursor, size }: { cursor: AgentCursor; size: Size }) {
   const id = useId()
-  const { phase, from } = cursor
+  const { phase } = cursor
+  const [from] = useState(cursor.from)
   const x = cursor.x * size.width / 1000
   const y = cursor.y * size.height / 1000
   const offset = {
-    '--cursor-x': (from.x * size.width / 1000 - x) + 'px',
-    '--cursor-y': (from.y * size.height / 1000 - y) + 'px'
+    transform: `translate(${x}px, ${y}px)`,
+    '--cursor-x': from.x * size.width / 1000 + 'px',
+    '--cursor-y': from.y * size.height / 1000 + 'px'
   } as CSSProperties
   const amber = phase === 'confirm'
   const accent = amber ? '#ffda71' : '#69f5ff'
   // Mirror near the viewport edges while keeping the tip at the exact hit point.
   const flip = `scale(${x > size.width - 30 ? -1 : 1} ${y > size.height - 30 ? -1 : 1})`
   const arrow = 'M0 0 L22 11 Q24 12 21 13 L13 15 L9 23 Q8 25 7 22 Z'
-  return <g transform={`translate(${x} ${y})`} pointerEvents="none">
+  return <g pointerEvents="none">
     <g data-agent-cursor={phase} style={offset}>
       <defs>
         <linearGradient id={id} x1="15%" y1="0%" x2="75%" y2="95%">
@@ -99,7 +101,7 @@ function AgentPointer({ cursor, size }: { cursor: AgentCursor; size: Size }) {
           <stop offset="1" stopColor={amber ? '#ff842b' : '#5855e8'}/>
         </linearGradient>
       </defs>
-      {phase !== 'move' && <g className={phase === 'click' ? 'cursor-pulse' : undefined} fill="none">
+      {phase !== 'move' && <g key={cursor.sequence} className={phase === 'click' ? 'cursor-pulse' : undefined} fill="none">
         <circle r={14} stroke="#102134" strokeWidth={3.5} opacity=".65"/>
         <circle r={14} stroke={accent} strokeWidth={2}/>
       </g>}
@@ -179,7 +181,7 @@ export function Scene({ marks, labelGaps, style, weight, effect, animate = [], t
     {shapes}
     {labels}
     {targets && <ChoicePins targets={targets} size={size}/>}
-    {cursor && <AgentPointer key={cursor.sequence} cursor={cursor} size={size}/>}
+    {cursor && <AgentPointer cursor={cursor} size={size}/>}
     {masks.length > 0 && <>
       <defs>
         <pattern id={id + '-pixels'} patternUnits="userSpaceOnUse" width={56} height={56}>

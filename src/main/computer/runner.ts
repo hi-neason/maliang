@@ -6,9 +6,10 @@ import { maskBounds } from '../../masking'
 import { AppError } from '../errors'
 import { screenEvidence, windowEvidence } from './evidence'
 import { browserBody, hasNewDetail, pixelChanges } from './navigation'
-import { captureImage, encodeFrame } from '../capture'
+import { startQueue } from './queue'
+import { captureImage, encodeFrame, startTaskCapture } from '../capture'
 import type { Transport } from '../vision'
-import { getDriver, type Driver } from './driver'
+import { getDriver, type ChangeWatch, type Driver, type Target } from './driver'
 import { searchURL } from './web'
 import { matchingControls } from './choices'
 import { activateApplication, requestedLaunch, resolveApplication, searchName, withDefaultBrowser } from './launch'
@@ -17,7 +18,8 @@ import { applyApprovalMode, assess, hasLabel, iconThreshold, isEditor, requestsN
 
 export class TaskError extends Error {
   constructor(readonly code: Denial | 'unsupportedKey' | 'selectAllUnsupported' | 'focus' | 'unavailable' | 'stale' | 'interrupted' | 'failed' | 'limit' |
-    'timeout' | 'duplicate' | 'unverified' | 'masked' | 'noStop' | 'ambiguousApp' | 'appNotFound' | 'launchFailed' | 'access' | 'foreignTarget',
+    'timeout' | 'duplicate' | 'unverified' | 'masked' | 'noStop' | 'ambiguousApp' | 'appNotFound' | 'launchFailed' | 'access' | 'foreignTarget' |
+    'targetChanged' | 'unstableResult',
     readonly action?: { number: number; kind: Step['kind'] }) {
     super(code)
   }
@@ -30,7 +32,7 @@ interface TaskOptions {
   marks: Mark[]
   signal: AbortSignal
   transport: Transport
-  hide: () => void
+  hide: (keepCursor?: boolean) => void
   present: (status: TaskStatus, point?: Step) => void
   confirm: (status: TaskStatus, point?: Step) => Promise<void>
   chooseApp: (status: TaskStatus, labels: string[]) => Promise<number>
@@ -72,7 +74,24 @@ const runtime = {
   open: (path: string) => shell.openPath(path)
 }
 
+type TaskResources = {
+  frames?: Awaited<ReturnType<typeof startTaskCapture>>
+  watch?: ChangeWatch
+  queue?: ReturnType<typeof startQueue>
+}
+
 export async function runComputerTask(options: TaskOptions, host = runtime) {
+  const resources: TaskResources = {}
+  try {
+    return await execute(options, host, resources)
+  } finally {
+    resources.queue?.close()
+    resources.watch?.close()
+    resources.frames?.close()
+  }
+}
+
+async function execute(options: TaskOptions, host: typeof runtime, task: TaskResources) {
   const { config, goal, display, marks, signal, transport, hide, present, confirm, choose } = options
   const t = messages[config.language].computer
   const masks = marks.filter(isMask)
@@ -99,16 +118,32 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
 
   async function checkFocus() {
     signal.throwIfAborted()
-    if (await driver.front() !== pid) throw new TaskError('stale')
+    let current = await driver.front()
+    // During an activation transition the OS can briefly report no owner.
+    // Never wait through a different application or pull focus back from it.
+    for (let i = 0; pid && !current && i < 6; i++) {
+      await pause(25)
+      current = await driver.front()
+    }
+    if (current !== pid) throw new TaskError('stale')
   }
 
-  async function uncover() {
+  let streamAttempted = false, reportedFallback = false
+  let notification = 0
+  let continuation: { target: Target; hands: number; at: number } | undefined
+
+  function waitForChange(ms: number) {
+    if (!task.watch) return pause(ms)
+    return task.watch.wait(notification, ms, signal).then(() => { notification = task.watch?.version() ?? 0 })
+  }
+
+  async function uncover(keepCursor = false) {
     signal.throwIfAborted()
-    hide()
+    hide(keepCursor && !!task.frames && process.platform === 'darwin')
     if (pid && !(await driver.front()) && await driver.previous() === pid) await driver.restore(pid)
-    // Let the compositor remove our windows. Wait longer only for activation.
-    await pause(55)
-    for (let i = 0; pid && !(await driver.front()) && i < 20; i++) await pause(45)
+    // Capture streams wait for a new frame. Only the fallback needs a
+    // compositor delay. Never wait for the cursor animation to finish.
+    for (let i = 0; pid && !(await driver.front()) && i < 24; i++) await pause(i < 4 ? 12 : 45)
     await checkFocus()
   }
 
@@ -116,7 +151,24 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     await checkFocus()
     if (!pid && process.platform === 'win32') throw new TaskError('focus')
     if (restrictedApp(await driver.frontName())) throw new TaskError('restrictedApp')
-    const image = await host.captureImage(display, masks, 1600)
+    const first = !streamAttempted
+    if (first && host === runtime) {
+      streamAttempted = true
+      task.frames = await startTaskCapture(display, masks, signal).catch(() => undefined)
+    }
+    let image = await task.frames?.read(!first || process.platform === 'win32')
+    if (!image) {
+      if (host === runtime) {
+        if (!reportedFallback) {
+          console.info('[Maliang] Using single-frame capture:', task.frames ? 'no fresh stream frame' : 'stream unavailable')
+          reportedFallback = true
+        }
+        hide()
+        await pause(34)
+        await checkFocus()
+      }
+      image = await host.captureImage(display, masks, 1600)
+    }
     await checkFocus()
     return image
   }
@@ -131,15 +183,14 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
   // Poll locally, stopping early once a changed, nonempty body settles.
   async function navigationFrame(before: NativeImage) {
     const deadline = performance.now() + 10_000
-    await pause(500)
     await uncover()
     const hands = await driver.inputCount()
     const window = await driver.frontBounds()
     const original = browserBody(before, window, bounds)
     let next = await observe()
     let previous = browserBody(next, window, bounds)
-    for (let wait = 240; performance.now() < deadline; wait = Math.min(wait + 180, 1000)) {
-      await pause(Math.min(wait, deadline - performance.now()))
+    for (let wait = 65; performance.now() < deadline; wait = Math.min(wait + 85, 500)) {
+      await waitForChange(Math.min(wait, deadline - performance.now()))
       next = await observe()
       const body = browserBody(next, window, bounds)
       if (hasNewDetail(original, body) && pixelChanges(previous, body) < 90) break
@@ -162,7 +213,7 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     }
   }
 
-  function position(step: Step) {
+  function position(step: Pick<Step, 'x' | 'y'>) {
     const x = pixel(step.x, bounds.width)
     const y = pixel(step.y, bounds.height)
     if (masks.some(mark => {
@@ -235,12 +286,13 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     const appIcon = await host.appIcon(selected.path)
     const match = { ...current, app: query, target: selected.names[0], purpose: '', appIcon }
     present({ ...match, phase: 'searchApps' })
-    await pause(360)
     await checkFocus()
     if (await driver.inputCount() !== hands) throw new TaskError('interrupted')
     present({ ...match, phase: 'opening' })
     const result = await activateApplication(driver, selected.path, signal, host.open)
     if (typeof result !== 'number') throw new TaskError(result)
+    task.watch?.close()
+    task.watch = undefined
     pid = result
     history.push(decision)
     noEffect = false
@@ -261,20 +313,78 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     } else if (!pid) throw new TaskError('appNotFound')
   }
   let frame = await observe()
+  let plannedWindow: ReturnType<Driver['frontBounds']> = null
+  // A notification or video in a different window can trip the full-display
+  // threshold. Ignore it only if the relevant area is inside the same bounds.
+  async function contextChanged(latest: NativeImage, points: { x: number; y: number }[]) {
+    const box = plannedWindow
+    if (!box || !points.length) return true
+    const live = await driver.frontBounds()
+    await checkFocus()
+    if (!live || box.x !== live.x || box.y !== live.y || box.width !== live.width || box.height !== live.height) return true
+    const left = (box.x - bounds.x) / bounds.width
+    const top = (box.y - bounds.y) / bounds.height
+    const right = left + box.width / bounds.width
+    const bottom = top + box.height / bounds.height
+    if (points.some(({ x, y }) => x < left * 1000 || x >= right * 1000 || y < top * 1000 || y >= bottom * 1000)) return true
+    const { width, height } = frame.getSize()
+    if (latest.getSize().width !== width || latest.getSize().height !== height) return true
+    const x = Math.max(0, Math.floor(left * width)), y = Math.max(0, Math.floor(top * height))
+    const rect = { x, y, width: Math.min(width, Math.ceil(right * width)) - x, height: Math.min(height, Math.ceil(bottom * height)) - y }
+    if (rect.width <= 0 || rect.height <= 0) return true
+    return changes(frame.crop(rect), latest.crop(rect), 384, 240) > 450
+  }
   let formatRetry = false
+  let plannedAt = 0
+  let ahead: { hands: number; app: string; browser: boolean } | undefined
+  async function beginPlan(app: string, browser: boolean) {
+    const focus = pid ? await focusedField() : undefined
+    plannedWindow = pid ? await driver.frontBounds() : null
+    await checkFocus()
+    const imageUrl = encodeFrame(frame, 80)
+    plannedAt = history.length
+    return startQueue(signal, (local, emit) => plan(config, goal, imageUrl, marks, history, local, transport,
+      { app, feedback, browser, focusedField: focus, imageSize: frame.getSize(), ...(newTextFile && { newTextFile }) },
+      verifyOnly, emit))
+  }
   while (true) {
     await checkFocus()
+    if (task.queue?.failed && history.length > plannedAt) {
+      verifyOnly = true
+      continuation = undefined
+      feedback = 'The action stream failed after input. Verify the result only. Do not repeat any input.'
+    }
+    const previous = continuation
+    continuation = undefined // Every exit other than a verified step drops the tail.
+    const predicted = ahead
+    ahead = undefined
+    if (!previous && !predicted) {
+      task.queue?.close()
+      task.queue = undefined
+    }
     const app = pid ? await driver.frontName() : ''
     const browser = !!pid && await driver.isBrowser()
-    const focus = pid ? await focusedField() : undefined
-    present({ ...observation, app, phase: observation.phase === 'observing' ? 'planning' : observation.phase })
     const handsBeforePlan = await driver.inputCount()
-    const imageUrl = encodeFrame(frame, 80)
+    if ((previous && previous.hands !== handsBeforePlan) || (predicted && predicted.hands !== handsBeforePlan)) {
+      throw new TaskError('interrupted')
+    }
+    if (predicted && (app !== predicted.app || predicted.browser !== browser)) throw new TaskError('stale')
     let decision: Decision
     try {
-      decision = await plan(config, goal, imageUrl, marks, history, signal, transport,
-        { app, feedback, browser, focusedField: focus, imageSize: frame.getSize(), ...(newTextFile && { newTextFile }) }, verifyOnly)
+      if (!previous) present({ ...observation, app, phase: observation.phase === 'observing' ? 'planning' : observation.phase })
+      task.queue ??= await beginPlan(app, browser)
+      const item = await task.queue.next()
+      if (!item) continue
+      decision = item
     } catch (error) {
+      signal.throwIfAborted()
+      if (previous) {
+        // Never start a broken response again after dispatching a prefix.
+        verifyOnly = true
+        feedback = 'The plan was interrupted. Verify the current screen only. Do not repeat any input.'
+        frame = await observe()
+        continue
+      }
       if (!(error instanceof AppError) || !['invalidResult', 'invalidReply'].includes(error.key)) throw error
       if (error instanceof InvalidCompletion) verifyOnly = true
       if (formatRetry) {
@@ -297,7 +407,7 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     // invalidate a completed task if the same app still shows the same result.
     const interrupted = await driver.inputCount() !== handsBeforePlan
     if (interrupted && decision.kind !== 'done') throw new TaskError('interrupted')
-    await uncover()
+    await uncover(true)
     if ('summary' in decision) {
       const last = history.at(-1)
       if (decision.kind === 'blocked' && browser && !verifyOnly &&
@@ -314,13 +424,14 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
       }
       if (decision.kind === 'done') {
         const latest = await observe()
-        const changed = changes(frame, latest, 384, 240)
-        if (changed > 450 || noEffect) {
+        const changed = changes(frame, latest, 384, 240) > 450 && await contextChanged(latest,
+          decision.marks.flatMap(m => [{ x: m.x1, y: m.y1 }, { x: m.x2, y: m.y2 }]))
+        if (changed || noEffect) {
           if (interrupted) throw new TaskError('interrupted')
-          if (++misses > 2) throw new TaskError(noEffect ? 'duplicate' : 'stale')
+          if (++misses > 2) throw new TaskError(noEffect ? 'duplicate' : 'unstableResult')
           verifyOnly = true
           frame = latest
-          if (changed > 450) noEffect = false
+          if (changed) noEffect = false
           feedback = noEffect ? 'No effect was observed. Do not claim success or repeat the action.'
             : 'The screen changed during planning. Verify the result on this frame.'
           continue
@@ -344,6 +455,14 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     if (history.length >= limit) throw new TaskError('limit')
     const current = { ...initial, app, step: history.length + 1 }
     const last = history.at(-1)
+    const active = task.queue
+    async function replan(rejected?: Step, latest?: NativeImage) {
+      active.close()
+      if (++misses > 2) throw new TaskError('targetChanged', rejected && { number: current.step, kind: rejected.kind })
+      feedback = 'No input was sent for this step. The previous target or layout could not be verified. Inspect the latest frame and return a single action. Never repeat a completed input.'
+      frame = latest ?? await observe()
+      observation = current
+    }
     if (decision.kind === 'open_app') {
       const opened = await launch(decision, current, await matchingApps(decision.name))
       if (opened) return opened
@@ -382,9 +501,14 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
       continue
     }
     if (!host.trusted()) throw new TaskError('access')
+    task.watch ??= driver.watchChanges?.()
+    notification = task.watch?.version() ?? 0
     if (decision.kind === 'shortcut') {
+      const prior = active.batch ? await focusedField() : undefined
       const repeated = last?.kind === 'shortcut' && last.value === decision.value
       if (browser && !repeated) await approveTool({ ...current, kind: 'shortcut', value: decision.value, purpose: decision.purpose })
+      active.check()
+      if (config.approvalMode !== 'always' && await driver.inputCount() !== handsBeforePlan) throw new TaskError('interrupted')
       if (!browser || repeated || !(await driver.shortcut(pid, decision.value))) {
         if (++misses > 2) throw new TaskError('duplicate')
         feedback = 'Browser shortcut unavailable or already attempted. Use a visible control instead.'
@@ -393,9 +517,22 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
       }
       history.push(decision)
       misses = 0
-      await pause(140)
+      const hands = await driver.inputCount()
+      await waitForChange(36)
       const next = await observe()
-      const effect = changes(frame, next, 384, 240) >= 12 || !!(await focusedField())
+      const field = await focusedField()
+      const effect = changes(frame, next, 384, 240) >= 12 || !!field
+      const moved = field && (!prior || prior.x !== field.x || prior.y !== field.y)
+      if (active.batch && active.more && moved && config.approvalMode !== 'always') {
+        const point = position(field)
+        const target = await driver.inspect(point.x, point.y, true)
+        // A swallowed shortcut must never turn into typing in a web form.
+        const purpose = decision.value.endsWith('+l') ? /address|location bar|地址栏|网址/i : /find in page|find on page|页内查找|在页面中查找/i
+        if (target?.focused && target.identity && target.pid === pid && !target.secure &&
+            target.toolbar && isEditor(target.role) && purpose.test(target.name)) {
+          continuation = { target, hands, at: performance.now() }
+        }
+      }
       noEffect = !effect
       feedback = effect ? undefined : 'Shortcut had no visible effect. Check the screen and try a different approach.'
       frame = next
@@ -407,7 +544,18 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     else if (decision.kind === 'click') candidates = matchingControls(decision, bounds, await driver.find(decision.target))
     await checkFocus()
     let step: Step
-    if (candidates.length > 1) {
+    if (previous) {
+      // Predicted coordinates never authorize the next click. Rebind to a
+      // unique live name or to the same editor that just acquired focus.
+      if (decision.kind === 'click' && candidates.length === 1 && last?.kind === 'click' &&
+          last.target !== decision.target && !isEditor(previous.target.role)) {
+        step = candidates[0]
+      } else if (decision.kind === 'type' && previous.target.identity && isEditor(previous.target.role)) {
+        const field = await focusedField()
+        if (!field || field.role !== previous.target.role) { await replan(); continue }
+        step = { ...decision, x: field.x, y: field.y }
+      } else { await replan(); continue }
+    } else if (candidates.length > 1) {
       const originals = []
       for (const option of candidates) {
         const point = position(option)
@@ -421,14 +569,14 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
       const question = decision.kind === 'choose' ? decision.question : candidates.length === 2 ? t.chooseTwo : t.chooseMany
       const choices = candidates.map(item => item.target)
       const index = await choose({ ...current, phase: 'choosing', purpose: question, choices }, candidates,
-        answer => interpretChoice(config, imageUrl, candidates, answer, signal, transport))
+        answer => interpretChoice(config, encodeFrame(frame, 80), candidates, answer, signal, transport))
       await uncover()
       step = candidates[index]
       const original = originals[index]
       const point = position(step)
       const live = await driver.inspect(point.x, point.y)
       if (original && (!live || original.window !== live.window || original.role !== live.role ||
-          original.pid !== live.pid || original.name !== live.name)) throw new TaskError('stale')
+          original.pid !== live.pid || original.name !== live.name)) throw new TaskError('targetChanged', { number: current.step, kind: step.kind })
     } else {
       if (decision.kind === 'choose') throw new TaskError('failed')
       // Never move to a distant namesake based only on a text match.
@@ -449,6 +597,12 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
     const point = position(step)
     const keyboardTarget = step.kind === 'type' || step.kind === 'key'
     const target = await driver.inspect(point.x, point.y, keyboardTarget)
+    if (previous && (!target || target.pid !== pid || target.window !== previous.target.window ||
+        (keyboardTarget ? !target.focused || target.identity !== previous.target.identity || target.role !== previous.target.role
+          : !hasLabel(target.name) || target.name !== step.target))) {
+      await replan()
+      continue
+    }
     if (!target || target.pid !== pid) {
       // No input happened. Ground a new plan in the actual owner and a fresh
       // frame, without authorizing an unverified click or reusing coordinates.
@@ -468,6 +622,11 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
       continue
     }
     const initialVerdict = assess(goal, step, target)
+    if (active.batch && (initialVerdict === 'confirm' || (initialVerdict === 'allow' && step.kind === 'click' && !isEditor(target.role) &&
+        (!hasLabel(target.name) || target.name !== step.target)))) {
+      await replan()
+      continue
+    }
     if (initialVerdict === 'newTabRequired' && !history.some(h => h.kind === 'key' && h.value === 'ctrl+t') && ++misses <= 1) {
       feedback = 'No input was sent. A new file needs a new Notepad tab. Use kind "key", value "ctrl+t" at focusedField first.'
       frame = await observe()
@@ -484,7 +643,7 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
       const crop = patch(frame, step, 192, 144)
       const detail = { x: crop.x, y: crop.y, url: crop.image.resize({ width: 576 }).toDataURL() }
       try {
-        icon = await identify(config, goal, imageUrl, detail, step, signal, transport)
+        icon = await identify(config, goal, encodeFrame(frame, 80), detail, step, signal, transport)
       } catch {
         signal.throwIfAborted()
       }
@@ -500,33 +659,50 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
       await confirm({ ...status, phase: 'confirm' }, step)
     } else {
       present(status, step)
-      await pause(205)
     }
-    await uncover()
-    const before = await observe()
-    const delta = difference(frame, before, step)
-    if (delta.near > 30 || delta.page > 450) {
-      // A page may have finished loading during inference. A previous choice
-      // or approval never carries over to a new observation.
-      if (++misses > 2 || candidates.length > 1 || verdict === 'confirm') throw new TaskError('stale')
-      feedback = 'The layout changed before input. Re-evaluate the latest screen.'
-      frame = before
-      observation = current
-      continue
+    await uncover(true)
+    // A queued target already passed live AX/UIA rebinding. The driver
+    // rechecks that element again at dispatch. Reuse its recent frame, and
+    // don't mistake a focus ring repaint for a different editor.
+    const sameField = !!previous && step.kind === 'type'
+    const reuse = previous && verdict === 'allow' && performance.now() - previous.at < 120
+    const handsBeforeCheck = verdict === 'confirm' || candidates.length > 1 ? await driver.inputCount() : handsBeforePlan
+    const layoutChanged = async (image: NativeImage) => {
+      const delta = difference(frame, image, step)
+      return (!sameField && delta.near > 30) || (delta.page > 450 && await contextChanged(image, [step]))
+    }
+    let before = reuse ? frame : await observe()
+    let changedBeforeInput = !reuse && await layoutChanged(before)
+    if (changedBeforeInput) {
+      // A focus animation may be present in the first frame after hiding the
+      // approval panel. Always compare the second frame to the original plan.
+      await pause(45)
+      before = await observe()
+      changedBeforeInput = await layoutChanged(before)
     }
 
-    // Native perform consumes and rechecks the inspected target exactly once.
     await checkFocus()
-    const dispatched = await driver.perform(step.kind, point.x, point.y, step.value)
+    if (await driver.inputCount() !== handsBeforeCheck) throw new TaskError('interrupted')
+    if (changedBeforeInput) {
+      // Nothing was dispatched. Discard the plan along with any approval.
+      await replan(step, before)
+      continue
+    }
+    // Native perform consumes and rechecks the inspected target exactly once.
+    active.check()
+    notification = task.watch?.version() ?? 0
+    const focusEditor = active.batch && active.more && step.kind === 'click' && isEditor(target.role)
+    const dispatched = await driver.perform(step.kind, point.x, point.y, step.value, focusEditor)
     if (dispatched === 'changed') {
-      if (++misses > 2 || verdict === 'confirm' || candidates.length > 1) throw new TaskError('stale')
-      feedback = 'The control was redrawn. Nothing was sent. Locate the target again in the current frame.'
-      frame = await observe()
-      observation = current
+      await replan(step)
       continue
     }
     if (step.kind === 'key' && step.value === 'ctrl+t' && dispatched !== true) throw blocked('newTabRequired', step)
     if (!dispatched) throw new TaskError('failed')
+    // The native driver distinguishes a posted HID click from AXPress.
+    // Count exactly our own mouse-down even if macOS delivers it later.
+    const handsAfter = driver.postedClick && step.kind === 'click'
+      ? (handsBeforeCheck + Number(driver.postedClick())) | 0 : await driver.inputCount()
     verifyOnly = dispatched === 'unverified'
     history.push(step)
     feedback = undefined
@@ -544,25 +720,37 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
 
     if (step.kind === 'click') {
       present({ ...status, phase: 'executing' }, step)
-      await pause(135)
-      await uncover()
+      await uncover(true)
     }
 
     // Reuse the first changed frame for planning. A slow app gets more time,
     // never another input. No JPEG encoding or uploads for local comparisons.
     let changed = false
-    for (const wait of [step.kind === 'click' ? 0 : 105, 150, 360, 700, 950]) {
-      await pause(wait)
+    for (const wait of [task.frames ? 0 : 16, 32, 65, 140, 300, 600, 950]) {
+      if (wait) await waitForChange(wait)
       frame = await observe()
       const progress = difference(before, frame, step)
       if (progress.near >= 8 || progress.page >= 12) {
         changed = true
         // Let scrolling or a screen transition settle before the next upload.
-        if (step.kind === 'scroll' || progress.page > 450) {
+        if (step.kind === 'scroll' || (progress.page > 450 && !(active.batch && active.more))) {
           for (let i = 0; i < 3; i++) {
-            await pause(85)
+            // Start the next horizon while checking stability after the last
+            // verified click. A moving page invalidates all speculative work.
+            if (!i && active.batch && !active.more && !verifyOnly && verdict === 'allow' &&
+                candidates.length <= 1 && step.kind === 'click' && !isEditor(target.role) &&
+                await driver.inputCount() === handsAfter) {
+              active.close()
+              task.queue = await beginPlan(app, browser)
+              ahead = { hands: handsAfter, app, browser }
+            }
+            await waitForChange(35)
             const next = await observe()
             const motion = changes(frame, next, 192, 120)
+            if (ahead && changes(frame, next, 384, 240) > 0) {
+              task.queue?.close()
+              ahead = undefined
+            }
             frame = next
             if (motion < 95) break
           }
@@ -578,6 +766,10 @@ export async function runComputerTask(options: TaskOptions, host = runtime) {
       }
     }
     noEffect = !changed
+    if (changed && !verifyOnly && active.batch && active.more && step.kind === 'click' &&
+        verdict === 'allow' && candidates.length <= 1) {
+      continuation = { target, hands: handsAfter, at: performance.now() }
+    }
     if (verifyOnly) {
       if (!changed) throw new TaskError('unverified')
       feedback = 'The app did not acknowledge the last click. Inspect this frame and return done only with visible evidence. Otherwise return blocked. No more input is allowed.'

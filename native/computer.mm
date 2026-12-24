@@ -24,9 +24,12 @@
 @end
 
 namespace {
-// Retain at most one AX window and one single-use hit, never window titles or field values.
+// Never retain window titles or field values. The previous AX element is an
+// identity witness only. perform() always does an independent hit test.
 static id lastWindow;
 static NSUInteger windowGeneration;
+static id lastElement;
+static NSUInteger elementGeneration;
 static MLTarget *pending;
 
 static napi_value boolean(napi_env env, bool value) {
@@ -63,6 +66,81 @@ static bool coordinates(napi_env env, napi_value *args, CGPoint &point) {
 
 static NSRunningApplication *foreground() {
   return NSWorkspace.sharedWorkspace.frontmostApplication;
+}
+
+// Only keep hints about how to query children. Never cache labels, positions,
+// matches or a negative result: not every AX provider emits layout changes.
+static NSMutableSet<NSString *> *countFirstRoles;
+static AXObserverRef changes;
+static napi_threadsafe_function wake;
+static int32_t watchToken;
+static pid_t watchedPid;
+
+static void stopWatch(void *) {
+  if (changes) {
+    CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(changes), kCFRunLoopCommonModes);
+    CFRelease(changes);
+    changes = nullptr;
+  }
+  if (wake) napi_release_threadsafe_function(wake, napi_tsfn_abort);
+  wake = nullptr;
+  watchedPid = 0;
+  countFirstRoles = nil;
+  lastElement = nil;
+}
+
+static void notifyChange(AXObserverRef observer, AXUIElementRef, CFStringRef, void *) {
+  // A one-slot queue coalesces bursts. No control or event data crosses into JS.
+  if (observer == changes && wake) napi_call_threadsafe_function(wake, nullptr, napi_tsfn_nonblocking);
+}
+
+static napi_value startObserving(napi_env env, napi_callback_info info) {
+  @autoreleasepool {
+    size_t count = 1;
+    napi_value callback;
+    pid_t pid = foreground().processIdentifier;
+    if (changes || pid <= 0 || pid == getpid() || !AXIsProcessTrusted() ||
+        napi_get_cb_info(env, info, &count, &callback, nullptr, nullptr) != napi_ok || count != 1)
+      return integer(env, 0);
+    id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    if (!app || AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app, .015f) != kAXErrorSuccess ||
+        AXObserverCreate(pid, notifyChange, &changes) != kAXErrorSuccess) return integer(env, 0);
+    bool subscribed = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(45);
+    for (CFStringRef key : {kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification,
+                            kAXValueChangedNotification, kAXLayoutChangedNotification, kAXWindowCreatedNotification,
+                            kAXSelectedChildrenChangedNotification, kAXSelectedRowsChangedNotification,
+                            kAXRowCountChangedNotification, kAXWindowMovedNotification, kAXWindowResizedNotification}) {
+      if (AXObserverAddNotification(changes, (__bridge AXUIElementRef)app, key, nullptr) == kAXErrorSuccess)
+        subscribed = true;
+      if (std::chrono::steady_clock::now() >= deadline) break;
+    }
+    if (!subscribed || foreground().processIdentifier != pid ||
+        napi_create_threadsafe_function(env, callback, nullptr, string(env, @"MaliangAXChange"), 1, 1,
+                                        nullptr, nullptr, nullptr, nullptr, &wake) != napi_ok) {
+      stopWatch(nullptr);
+      return integer(env, 0);
+    }
+    napi_unref_threadsafe_function(env, wake);
+    napi_add_env_cleanup_hook(env, stopWatch, nullptr);
+    watchedPid = pid;
+    countFirstRoles = [NSMutableSet set];
+    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(changes), kCFRunLoopCommonModes);
+    watchToken = watchToken == INT32_MAX ? 1 : watchToken + 1;
+    return integer(env, watchToken);
+  }
+}
+
+static napi_value stopObserving(napi_env env, napi_callback_info info) {
+  size_t count = 1;
+  napi_value arg;
+  int32_t token;
+  if (!changes || napi_get_cb_info(env, info, &count, &arg, nullptr, nullptr) != napi_ok ||
+      count != 1 || napi_get_value_int32(env, arg, &token) != napi_ok || token != watchToken)
+    return boolean(env, false);
+  napi_remove_env_cleanup_hook(env, stopWatch, nullptr);
+  stopWatch(nullptr);
+  return boolean(env, true);
 }
 
 // CGWindowList is ordered front to back in the same global point space as AX.
@@ -440,6 +518,23 @@ static MLTarget *hitTest(CGPoint point, bool keyboardTarget = false) {
   return foreground().processIdentifier == pid ? target : nil;
 }
 
+// A web page can label an arbitrary text field "Address". Only the native
+// toolbar outside any AXWebArea can attest to browser chrome after a shortcut.
+static bool toolbarField(MLTarget *target) {
+  id parent = target.element;
+  bool toolbar = false;
+  for (int i = 0; i < 12; ++i) {
+    parent = readAttribute(parent, kAXParentAttribute);
+    if (!ownedBy(parent, target.pid)) break;
+    AXUIElementSetMessagingTimeout(ax(parent), .01f);
+    NSString *role = textAttribute(parent, kAXRoleAttribute);
+    if (!role.length || [role isEqual:@"AXWebArea"]) break;
+    if ([role isEqual:@"AXToolbar"]) toolbar = true;
+    if ([role isEqual:@"AXWindow"]) return toolbar;
+  }
+  return false;
+}
+
 static napi_value inspect(napi_env env, napi_callback_info info) {
   @autoreleasepool {
     pending = nil;
@@ -450,6 +545,10 @@ static napi_value inspect(napi_env env, napi_callback_info info) {
     if (napi_get_cb_info(env, info, &count, args, nullptr, nullptr) == napi_ok && count >= 2 &&
         (count == 2 || napi_get_value_bool(env, args[2], &keyboardTarget) == napi_ok) &&
         coordinates(env, args, point)) pending = hitTest(point, keyboardTarget);
+    if (!sameElement(lastElement, pending.element)) {
+      lastElement = pending.element;
+      ++elementGeneration;
+    }
     if (!pending) {
       napi_get_null(env, &result);
       return result;
@@ -458,6 +557,10 @@ static napi_value inspect(napi_env env, napi_callback_info info) {
     napi_set_named_property(env, result, "pid", integer(env, pending.pid));
     napi_set_named_property(env, result, "app", string(env, pending.app));
     napi_set_named_property(env, result, "window", string(env, pending.window));
+    if (pending.element)
+      napi_set_named_property(env, result, "identity", string(env, [@(elementGeneration) stringValue]));
+    if (keyboardTarget && pending.focused && field(pending.role) && !pending.secure && pending.name.length)
+      napi_set_named_property(env, result, "toolbar", boolean(env, toolbarField(pending)));
     napi_set_named_property(env, result, "role", string(env, pending.role));
     napi_set_named_property(env, result, "name", string(env, pending.name));
     napi_set_named_property(env, result, "secure", boolean(env, pending.secure));
@@ -549,18 +652,24 @@ static napi_value findControls(napi_env env, napi_callback_info info) {
       // Limit the AX response itself, even for virtualized tables with thousands of rows.
       if (!withinBudget(node, deadline)) return fallback;
       CFArrayRef raw = nullptr;
-      AXError status = AXUIElementCopyAttributeValues(ax(node), kAXChildrenAttribute, 0,
-                                                     limit - nodes.count + 1, &raw);
+      // Some providers reject offset zero for every leaf. After learning that
+      // behavior, a live count saves a second IPC on similar controls. A node
+      // that grew children since the last lookup still gets fully traversed.
+      CFIndex length = -1;
+      bool leaf = pid == watchedPid && [countFirstRoles containsObject:role] &&
+        AXUIElementGetAttributeValueCount(ax(node), kAXChildrenAttribute, &length) == kAXErrorSuccess && !length;
+      AXError status = leaf ? kAXErrorNoValue : AXUIElementCopyAttributeValues(ax(node), kAXChildrenAttribute, 0,
+                                                                               limit - nodes.count + 1, &raw);
       NSArray *children = CFBridgingRelease(raw);
       if (status == kAXErrorSuccess) {
         if (!children || nodes.count + children.count > limit) return fallback;
         [nodes addObjectsFromArray:children];
       } else if (status == kAXErrorIllegalArgument) {
         // Index zero can be out of range on an empty child list. Verify before treating it as a leaf.
-        CFIndex length = 0;
         if (!withinBudget(node, deadline) ||
             AXUIElementGetAttributeValueCount(ax(node), kAXChildrenAttribute, &length) != kAXErrorSuccess ||
             length != 0) return fallback;
+        if (pid == watchedPid && countFirstRoles.count < 32 && role.length < 80) [countFirstRoles addObject:role];
       } else if (status != kAXErrorAttributeUnsupported && status != kAXErrorNoValue) return fallback;
       if (!index && !children.count) return fallback;
       if (!control(role) || [meta[2] isEqual:@NO]) continue;
@@ -619,6 +728,11 @@ static bool postPair(pid_t pid, CGEventRef down, CGEventRef up) {
   return dispatch;
 }
 
+// Unlike AXPress, injecting a mouse click asynchronously increments the
+// HID counter. Let the runner account for exactly that one mouse-down.
+static bool injectedClick;
+static napi_value postedClick(napi_env env, napi_callback_info) { return boolean(env, injectedClick); }
+
 static bool mouseClick(MLTarget *target) {
   // PID-targeted mouse events bypass normal window-server hit testing.
   // For real pointer events recheck the top window immediately before posting.
@@ -630,6 +744,7 @@ static bool mouseClick(MLTarget *target) {
                   !CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonRight) &&
                   ready(target.pid);
   if (dispatch) {
+    injectedClick = true;
     CGEventRef prior = CGEventCreate(nullptr);
     CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
     CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
@@ -660,7 +775,19 @@ static bool mouseClick(MLTarget *target) {
   return dispatch;
 }
 
-static napi_value click(napi_env env, MLTarget *target) {
+static napi_value click(napi_env env, MLTarget *target, bool focusEditor) {
+  // Only the runner can request editor focus for a planned click + type.
+  // AX focus avoids synthetic mouse events and doesn't reposition the caret.
+  if (focusEditor && field(target.role) && !target.focused) {
+    Boolean writable = false;
+    AXUIElementRef element = ax(target.element);
+    if (AXUIElementIsAttributeSettable(element, kAXFocusedAttribute, &writable) == kAXErrorSuccess && writable) {
+      if (!ready(target.pid)) return boolean(env, false);
+      AXError result = AXUIElementSetAttributeValue(element, kAXFocusedAttribute, kCFBooleanTrue);
+      // An unknown outcome must not result in another click.
+      return result == kAXErrorSuccess ? boolean(env, true) : string(env, @"unverified");
+    }
+  }
   // Press on a row may invoke its default action instead of selecting it.
   if ([target.role isEqual:@"AXRow"] || [target.role isEqual:@"AXStaticText"] ||
       field(target.role)) return boolean(env, mouseClick(target));
@@ -730,13 +857,16 @@ static bool typeText(MLTarget *target, NSString *value) {
 
 static napi_value perform(napi_env env, napi_callback_info info) {
   @autoreleasepool {
+    injectedClick = false;
     MLTarget *old = pending;
     pending = nil;
-    napi_value args[4];
-    size_t count = 4;
+    napi_value args[5];
+    size_t count = 5;
+    bool focusEditor = false;
     CGPoint point;
     if (!old || old.secure || napi_get_cb_info(env, info, &count, args, nullptr, nullptr) != napi_ok ||
-        count != 4 || !coordinates(env, args + 1, point) || !CGPointEqualToPoint(point, old.point) ||
+        (count != 4 && (count != 5 || napi_get_value_bool(env, args[4], &focusEditor) != napi_ok)) ||
+        !coordinates(env, args + 1, point) || !CGPointEqualToPoint(point, old.point) ||
         !AXIsProcessTrusted() || !CGPreflightPostEventAccess()) return boolean(env, false);
     NSString *kind = argument(env, args[0]);
     NSString *value = argument(env, args[3]);
@@ -753,7 +883,7 @@ static napi_value perform(napi_env env, napi_callback_info info) {
       return boolean(env, [kind isEqual:@"scroll"] && scroll(live, value));
     }
     if (!sameElement(live.element, old.element)) return string(env, @"changed");
-    if ([kind isEqual:@"click"]) return !value.length ? click(env, live) : boolean(env, false);
+    if ([kind isEqual:@"click"]) return !value.length ? click(env, live, focusEditor) : boolean(env, false);
     if ([kind isEqual:@"scroll"]) return boolean(env, scroll(live, value));
     if (!live.focused) return boolean(env, false);
     if ([kind isEqual:@"type"]) return boolean(env, typeText(live, value));
@@ -901,6 +1031,7 @@ static void cleanup(void *) {
     lastExternal = nil;
     pending = nil;
     lastWindow = nil;
+    lastElement = nil;
   }
 }
 } // namespace
@@ -915,11 +1046,14 @@ NAPI_MODULE_INIT() {
       }];
     napi_add_env_cleanup_hook(env, cleanup, nullptr);
     const napi_property_descriptor methods[] = {
+      {"startObserving", nullptr, startObserving, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"stopObserving", nullptr, stopObserving, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"front", nullptr, front, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"frontName", nullptr, frontName, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"frontPath", nullptr, frontPath, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"frontBounds", nullptr, frontBounds, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"applications", nullptr, applications, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"postedClick", nullptr, postedClick, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"inputCount", nullptr, inputCount, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"isBrowser", nullptr, isBrowser, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"openSearch", nullptr, openSearch, nullptr, nullptr, nullptr, napi_default, nullptr},

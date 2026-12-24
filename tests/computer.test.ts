@@ -237,7 +237,7 @@ test('cancellation, real user input, or a different foreground app prevents foll
   assert.equal(await activateApplication(driver, path, controller.signal, async () => {
     inputs++
     return ''
-  }), 'stale')
+  }), 'interrupted')
   assert.equal(await activateApplication(driver, path, controller.signal, async () => {
     foreground++
     return ''

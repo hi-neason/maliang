@@ -57,7 +57,7 @@ export function searchName(app: Application, requested: string, goal: string) {
 export async function activateApplication(
   driver: Pick<TaskDriver, 'front' | 'frontPath' | 'inputCount'>,
   path: string, signal: AbortSignal, open: (path: string) => Promise<string>
-): Promise<number | 'stale' | 'launchFailed'> {
+): Promise<number | 'stale' | 'interrupted' | 'launchFailed'> {
   signal.throwIfAborted()
   const previous = await driver.front()
   const before = await driver.inputCount()
@@ -67,7 +67,7 @@ export async function activateApplication(
   let candidate = 0
   while (Date.now() < deadline) {
     await delay(candidate ? 95 : 55, undefined, { signal })
-    if (await driver.inputCount() !== before) return 'stale'
+    if (await driver.inputCount() !== before) return 'interrupted'
     const pid = await driver.front()
     if (pid && await driver.frontPath() === path) {
       if (candidate === pid) return pid

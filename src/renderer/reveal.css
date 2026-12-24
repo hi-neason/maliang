@@ -1,6 +1,9 @@
 @media (prefers-reduced-motion: no-preference) {
-  [data-agent-cursor="move"], [data-agent-cursor="confirm"] {
-    animation: cursor-arrive 165ms cubic-bezier(.24,.7,.24,1) backwards;
+  [data-agent-cursor] {
+    transition: transform 92ms cubic-bezier(.24,.7,.24,1);
+  }
+  @starting-style {
+    [data-agent-cursor] { transform: translate(var(--cursor-x), var(--cursor-y)) !important }
   }
   .cursor-pulse {
     transform-box: fill-box;
@@ -13,10 +16,6 @@
   }
   /* Drop the stencil at the last frame so soft glow and dry edges stay intact. */
   .ink-art { animation: ink-finish var(--ink-time) steps(1, end) var(--ink-delay) forwards }
-}
-@keyframes cursor-arrive {
-  from { transform: translate(var(--cursor-x), var(--cursor-y)) }
-  to { transform: translate(0, 0) }
 }
 @keyframes cursor-pulse {
   from { transform: scale(.42); opacity: 1 }

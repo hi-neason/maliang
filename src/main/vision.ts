@@ -101,9 +101,109 @@ function isDeepSeekFlash(config: ModelConfig) {
   return config.model.trim() === 'deepseek-v4-flash' && new URL(config.baseUrl).origin === 'https://api.deepseek.com'
 }
 
+type Delta = (text: string) => void
+
+function parseResponse(data: string) {
+  try {
+    return JSON.parse(data)
+  } catch {
+    // Never forward raw response bodies or parser errors to the renderer.
+    throw new AppError('invalidReply')
+  }
+}
+
+function streamDelta(data: string): string {
+  const chunk = parseResponse(data)
+  if (chunk?.error || !Array.isArray(chunk?.choices)) throw new AppError('invalidReply')
+  if (!chunk.choices.length && chunk.usage) return ''
+  const choice = chunk.choices[0]
+  if (!choice?.delta || (choice.index != null && choice.index !== 0) ||
+      (choice.finish_reason != null && choice.finish_reason !== 'stop') || choice.delta.refusal) {
+    throw new AppError('invalidReply')
+  }
+  const content = choice.delta.content ?? ''
+  if (typeof content !== 'string') throw new AppError('invalidReply')
+  return content
+}
+
+function rejectsStreaming(body: string) {
+  let message = body
+  try {
+    const error = JSON.parse(body)?.error
+    if (error?.param === 'stream' && error.code === 'unsupported_parameter') return true
+    message = typeof error === 'string' ? error : error?.message
+  } catch {
+    // A gateway may reject the parameter with plain text.
+  }
+  if (typeof message !== 'string') return false
+  const text = message.toLowerCase().replace(/['"`:=]/g, ' ').replace(/\s+/g, ' ')
+  return /\bstream(?:ing)?(?: true| mode)?(?: is)? (?:not supported|unsupported|must be false|not implemented)\b/.test(text) ||
+    /\b(?:unsupported|unknown parameter|does not support)(?: parameter)? stream(?:ing)?\b/.test(text)
+}
+
+// A read can contain half a UTF-8 character, part of an event, or several events.
+// Only completed data events reach the planner. A truncated stream is not a plan.
+async function readBody(response: Response, signal: AbortSignal, onDelta?: Delta): Promise<string> {
+  const reader = response.body?.getReader()
+  if (!reader) throw new AppError('network')
+  const decoder = new TextDecoder()
+  let bytes = 0, raw = '', content = ''
+  let events: boolean | undefined
+  const cancel = () => { void reader.cancel().catch(() => {}) }
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    signal.throwIfAborted()
+    while (true) {
+      const { done, value } = await reader.read()
+      signal.throwIfAborted()
+      if (done) break
+      bytes += value.length
+      if (bytes > maxResponseBytes) throw new AppError('tooLarge')
+      raw += decoder.decode(value, { stream: true })
+      if (!onDelta) continue
+      // Some compatible endpoints ignore stream:true and return ordinary JSON.
+      if (events === undefined && raw.trimStart()) events = !raw.trimStart().startsWith('{')
+      if (!events) continue
+      let separator
+      while ((separator = /\r?\n\r?\n|\r\r/.exec(raw))) {
+        const block = raw.slice(0, separator.index)
+        raw = raw.slice(separator.index + separator[0].length)
+        const data = block.split(/\r\n?|\n/).filter(line => line.startsWith('data:'))
+          .map(line => line.slice(5).trimStart()).join('\n')
+        if (!data) continue
+        if (data.trim() === '[DONE]') {
+          if (!content.trim()) throw new AppError('invalidReply')
+          return content.trim()
+        }
+        const delta = streamDelta(data)
+        if (delta) {
+          content += delta
+          onDelta(delta)
+          signal.throwIfAborted()
+        }
+      }
+    }
+    if (events) throw new AppError('invalidReply')
+    raw += decoder.decode()
+    if (!response.ok) return raw
+    const choice = parseResponse(raw)?.choices?.[0]
+    const text = choice?.message?.content
+    if (typeof text !== 'string' || !text.trim() || (onDelta && choice.finish_reason && choice.finish_reason !== 'stop')) {
+      throw new AppError('invalidReply')
+    }
+    // Buffered replies are complete. Validate the entire plan before any
+    // action can reach the consumer, even if it contains invalid trailing keys.
+    signal.throwIfAborted()
+    return text.trim()
+  } finally {
+    signal.removeEventListener('abort', cancel)
+    cancel()
+  }
+}
+
 export async function request(
   config: ModelConfig, system: string, prompt: string, imageUrl: string, signal: AbortSignal, transport: Transport,
-  { detailUrl, structured }: { detailUrl?: string; structured?: boolean } = {}
+  { detailUrl, structured, onDelta }: { detailUrl?: string; structured?: boolean; onDelta?: Delta } = {}
 ): Promise<string> {
   const { baseUrl, model, apiKey } = validateConfig(config)
   const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : baseUrl + '/chat/completions'
@@ -111,19 +211,17 @@ export async function request(
   // about a full screen. Use its low-latency mode only for structured screen interactions.
   const flashJSON = structured && isDeepSeekFlash(config)
   const timeout = AbortSignal.timeout(flashJSON ? 120_000 : 60_000)
+  const deadline = AbortSignal.any([signal, timeout])
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (apiKey) headers.Authorization = 'Bearer ' + apiKey
-  let raw = ''
-  const decoder = new TextDecoder()
-  let response: Response | undefined
-  try {
-    response = await transport(endpoint, {
+  function send(stream: boolean) {
+    deadline.throwIfAborted()
+    return transport(endpoint, {
       method: 'POST',
       redirect: 'error', credentials: 'omit', cache: 'no-store',
-      signal: AbortSignal.any([signal, timeout]),
-      headers,
+      signal: deadline, headers,
       body: JSON.stringify({
-        model, stream: false,
+        model, stream,
         ...(flashJSON && { thinking: { type: 'disabled' }, temperature: 0, response_format: { type: 'json_object' } }),
         messages: [
           { role: 'system', content: system },
@@ -135,38 +233,31 @@ export async function request(
         ]
       })
     })
+  }
+  let response: Response | undefined
+  try {
+    response = await send(!!onDelta)
+    // Only retry a rejected HTTP request explicitly identifying stream as unsupported.
+    // Once a successful response has started, no error can replay the screenshot.
+    if (onDelta && [400, 422, 501].includes(response.status)) {
+      const error = await readBody(response, deadline)
+      if (rejectsStreaming(error)) {
+        response = undefined
+        response = await send(false)
+      }
+    }
     if (!response.ok) {
       void response.body?.cancel().catch(() => {})
-      throw new Error()
+      throw statusError(response.status)
     }
-    let bytes = 0
-    const reader = response.body?.getReader()
-    if (!reader) throw new Error()
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      bytes += value.length
-      if (bytes > maxResponseBytes) {
-        void reader.cancel().catch(() => {})
-        throw new RangeError()
-      }
-      raw += decoder.decode(value, { stream: true })
-    }
-    raw += decoder.decode()
+    return await readBody(response, deadline, onDelta)
   } catch (error) {
     if (signal.aborted) throw new AppError('cancelled')
     if (timeout.aborted) throw new AppError('timeout')
     if (response && !response.ok) throw statusError(response.status)
-    if (error instanceof RangeError) throw new AppError('tooLarge')
+    if (error instanceof AppError) throw error
     throw new AppError('network')
   }
-  try {
-    const content = JSON.parse(raw)?.choices?.[0]?.message?.content
-    if (typeof content === 'string' && content.trim()) return content.trim()
-  } catch {
-    // Do not forward provider response bodies or JSON fragments to the renderer.
-  }
-  throw new AppError('invalidReply')
 }
 
 // Only route unambiguous follow-ups here. Named targets, line numbers and

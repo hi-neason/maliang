@@ -23,7 +23,8 @@ const proof = { type: 'underline', color: 'green', x1: 110, y1: 205, x2: 310, y2
 const done = { kind: 'done', summary: 'New message visible', marks: [proof] }
 function scenario(approvalMode: ApprovalMode, decisions: object[], options: {
   goal?: string; initialPid?: number; interruptAt?: number; switchAt?: number; changeAt?: number; marks?: Mark[]
-  blankCaptures?: number
+  blankCaptures?: number; signal?: AbortSignal; transport?: (call: number, init: RequestInit) => Response | Promise<Response>
+  backgroundRefresh?: boolean; flashAtCapture?: number
 } = {}) {
   let pid = options.initialPid ?? 10
   let inputs = 0
@@ -48,12 +49,13 @@ function scenario(approvalMode: ApprovalMode, decisions: object[], options: {
     config: { ...defaultAppearance, approvalMode, baseUrl: 'https://example.org/v1', model: 'vision', language: 'en', apiKey: '' },
     display: { bounds: { x: 0, y: 0, width: 800, height: 600 } } as Display,
     goal: options.goal ?? 'Send the draft. Open Browser and search Baidu for books.', marks: options.marks ?? [],
-    signal: AbortSignal.timeout(10000),
-    transport: async () => {
+    signal: options.signal ?? AbortSignal.timeout(10000),
+    transport: async (_, init) => {
       observations.push(captures.length)
       count++
       if (options.interruptAt === count) inputs++
       if (options.switchAt === count) pid++
+      if (options.transport) return options.transport(count, init)
       return Response.json({ choices: [{ message: { content: JSON.stringify(decisions.shift()) } }] })
     },
     present: status => phases.push(status.phase), hide: () => {},
@@ -65,7 +67,16 @@ function scenario(approvalMode: ApprovalMode, decisions: object[], options: {
     captureImage: async () => {
       captures.push(pid)
       if (events.includes('web_search') && captures.length <= (options.blankCaptures ?? 0) + 1) return frame(255, true)
-      return frame(60 * events.filter(item => !item.startsWith('approve-')).length + (options.changeAt && options.changeAt <= count ? 80 : 0))
+      const shade = 60 * events.filter(item => !item.startsWith('approve-')).length
+      if (captures.length === options.flashAtCapture) return frame(shade + 80)
+      if (options.backgroundRefresh) {
+        const image = frame(shade + count * 50)
+        // Only pixels outside the foreground window are changing.
+        image.crop = rect => rect.x >= 20 && rect.y >= 10 && rect.x + rect.width <= 740 && rect.y + rect.height <= 550
+          ? frame(shade) : image
+        return image
+      }
+      return frame(shade + (options.changeAt && options.changeAt <= count ? 80 : 0))
     }
   })
   return { events, phases, captures, observations, run, driver }
@@ -239,6 +250,63 @@ test('an unacknowledged press can be verified from the changed screen without a 
   assert.ok(phases.includes('executing'))
 })
 
+test('redraw during confirmation discards the old approval and sends only once after rechecking', async () => {
+  const sim = scenario('smart', [submit, submit, done], { changeAt: 1 })
+  assert.equal((await sim.run()).kind, 'done')
+  assert.deepEqual(sim.events, ['approve-click', 'approve-click', 'click'])
+})
+
+test('background refreshes outside the target window do not cancel approval or completion', async () => {
+  const sim = scenario('smart', [submit, done], { backgroundRefresh: true })
+  assert.equal((await sim.run()).kind, 'done')
+  assert.deepEqual(sim.events, ['approve-click', 'click'])
+  assert.equal(sim.observations.length, 2)
+})
+
+test('a single transition frame on returning focus does not require another approval or model call', async () => {
+  const sim = scenario('smart', [submit, done], { flashAtCapture: 2 })
+  assert.equal((await sim.run()).kind, 'done')
+  assert.deepEqual(sim.events, ['approve-click', 'click'])
+  assert.equal(sim.observations.length, 2)
+})
+
+test('completed input remains read-only if the result keeps changing', async () => {
+  const sim = scenario('smart', [submit, done, done, done], { backgroundRefresh: true })
+  sim.driver.frontBounds = () => sim.events.includes('click') ? null : { x: 20, y: 10, width: 720, height: 540 }
+  await assert.rejects(sim.run(), { code: 'unstableResult' })
+  assert.deepEqual(sim.events, ['approve-click', 'click'])
+})
+
+test('a native redraw before dispatch is recoverable, but a possibly delivered action cannot be retried', async () => {
+  const sim = scenario('smart', [submit, submit, done])
+  let attempts = 0
+  sim.driver.perform = kind => {
+    if (!attempts++) return 'changed'
+    sim.events.push(kind)
+    return 'unverified'
+  }
+  assert.equal((await sim.run()).kind, 'done')
+  assert.deepEqual(sim.events, ['approve-click', 'approve-click', 'click'])
+})
+
+test('repeated native mismatches stop with a precise step and no input', async () => {
+  const sim = scenario('smart', [submit, submit, submit])
+  sim.driver.perform = () => 'changed'
+  await assert.rejects(sim.run(), { code: 'targetChanged', action: { number: 1, kind: 'click' } })
+  assert.deepEqual(sim.events, ['approve-click', 'approve-click', 'approve-click'])
+})
+
+test('a brief gap in foreground reporting can recover without switching applications', async () => {
+  const sim = scenario('smart', [submit, done])
+  let gap = true
+  sim.driver.front = () => {
+    if (sim.observations.length && gap) { gap = false; return 0 }
+    return 10
+  }
+  assert.equal((await sim.run()).kind, 'done')
+  assert.deepEqual(sim.events, ['approve-click', 'click'])
+})
+
 test('full access never repeats a possibly completed press, even at another location', async () => {
   const { run, events } = scenario('full', [submit, { ...submit, x: 800 }])
   await assert.rejects(run(), { code: 'unverified' })
@@ -268,4 +336,190 @@ test('per-step approval also covers launch, search and shortcut tools before dis
   ])
   await run()
   assert.deepEqual(events, ['approve-open_app', 'open_app', 'approve-web_search', 'web_search', 'approve-shortcut', 'shortcut'])
+})
+
+const named = (target: string, x: number) => ({
+  ...submit, target, x, risk: 'routine', purpose: 'Show ' + target
+})
+const pages = [named('General', 200), named('Display', 500), named('Colors', 800)]
+function tabs(steps = pages, options: Parameters<typeof scenario>[2] = {}) {
+  const sim = scenario('smart', [{ actions: steps }, done], { goal: 'Show the Colors settings', ...options })
+  sim.driver.find = name => pages.filter(s => s.target === name).map(s => ({ name, x: s.x * .8, y: 300 }))
+  sim.driver.inspect = x => ({ role: 'AXButton', app: 'Chat', pid: 10, window: 'w',
+    name: pages.find(s => s.x * .8 === x)?.target ?? '', focused: false, secure: false })
+  sim.driver.perform = kind => { sim.events.push(kind); return true }
+  return sim
+}
+
+test('three verified clicks share one plan and one final read, without replaying a coordinate', async () => {
+  const sim = tabs()
+  assert.equal((await sim.run()).kind, 'done')
+  assert.deepEqual(sim.events, ['click', 'click', 'click'])
+  assert.equal(sim.observations.length, 2)
+})
+
+test('a stale window, missing match or ambiguous match invalidates remaining clicks', async () => {
+  for (const failure of ['window', 'missing', 'ambiguous', 'changed label']) {
+    const sim = tabs()
+    const { find, inspect } = sim.driver
+    sim.driver.find = name => sim.events.length && failure === 'missing' ? null
+      : sim.events.length && failure === 'ambiguous' ? [{ x: 30, y: 50, name }, { x: 50, y: 60, name }] : find(name)
+    sim.driver.inspect = (x,y) => ({ ...inspect(x,y)!,
+      ...(sim.events.length && failure === 'window' ? { window: 'another' } : {}),
+      ...(sim.events.length && failure === 'changed label' ? { name: 'Delete' } : {}) })
+    await sim.run()
+    assert.deepEqual(sim.events, ['click'], failure)
+  }
+})
+
+test('fast path binds literal text to the same newly focused editor', async () => {
+  for (const switched of [true, false]) {
+    const field = named('Search', 200)
+    const sim = tabs([field, { ...field, kind: 'type', value: 'Colors' }])
+    sim.driver.focusedField = () => sim.events.length ? { x: 160, y: 300, role: 'AXTextField' } : null
+    sim.driver.inspect = () => ({ pid: 10, app: 'Chat', window: 'w', role: 'AXTextField',
+      identity: switched && sim.events.length ? 'different' : 'field', name: '', focused: !!sim.events.length, secure: false })
+    await sim.run()
+    assert.deepEqual(sim.events, switched ? ['click'] : ['click', 'type'])
+  }
+})
+
+const answer = (data: unknown) => Response.json({ choices: [{ message: { content: JSON.stringify(data) } }] })
+const chunk = (content: string) => Buffer.from('data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n\n')
+
+test('a complete low-risk prefix runs while the next streamed action is still being generated', async () => {
+  const first = { ...pages[0], purpose: 'Open "a},b" settings' }
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  const sim = tabs(pages, { transport(call, init) {
+    if (call > 1) return answer(done)
+    assert.ok(JSON.parse(String(init.body)).stream)
+    return new Response(new ReadableStream({ start(controller) {
+      stream = controller
+      const prefix = '{"kind":"actions","actions":[' + JSON.stringify(first) + ','
+      for (const char of prefix) controller.enqueue(chunk(char))
+    } }))
+  } })
+  sim.driver.perform = kind => {
+    if (!sim.events.length) {
+      stream.enqueue(chunk(JSON.stringify(pages[1]) + ']}'))
+      stream.enqueue(Buffer.from('data: [DONE]\n\n'))
+      stream.close()
+    }
+    sim.events.push(kind)
+    return true
+  }
+  await sim.run()
+  assert.deepEqual(sim.events, ['click', 'click'])
+  assert.equal(sim.observations.length, 2)
+})
+
+test('a truncated stream after a click can only be followed by read-only verification', async () => {
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  const sim = tabs(pages, { transport(call, init) {
+    if (call > 1) {
+      assert.match(JSON.parse(String(init.body)).messages[0].content, /Read only/)
+      return answer(pages[1])
+    }
+    return new Response(new ReadableStream({ start(controller) {
+      stream = controller
+      controller.enqueue(chunk('{"actions":[' + JSON.stringify(pages[0]) + ','))
+    } }))
+  } })
+  sim.driver.perform = kind => { sim.events.push(kind); stream.close(); return true }
+  await assert.rejects(sim.run(), { code: 'unverified' })
+  assert.deepEqual(sim.events, ['click'])
+})
+
+test('user intervention, cancellation or lack of native acknowledgement stops the whole queue', async () => {
+  for (const reason of ['user', 'cancel', 'unverified']) {
+    const controller = new AbortController()
+    const sim = tabs(pages, { signal: controller.signal })
+    let inputs = 0, closed = 0
+    sim.driver.watchChanges = () => ({ version: () => 0, wait: async () => { if (reason === 'user') inputs++ }, close: () => { closed++ } })
+    sim.driver.inputCount = () => inputs
+    sim.driver.perform = kind => {
+      sim.events.push(kind)
+      if (reason === 'cancel') controller.abort()
+      return reason === 'unverified' ? 'unverified' : true
+    }
+    if (reason === 'unverified') await sim.run()
+    else await assert.rejects(sim.run(), reason === 'user' ? { code: 'interrupted' } : { name: 'AbortError' })
+    assert.deepEqual(sim.events, ['click'])
+    assert.equal(closed, 1)
+  }
+})
+
+test('a swallowed browser shortcut cannot type a search into an existing field', async () => {
+  const shortcut = { kind: 'shortcut', value: process.platform === 'win32' ? 'ctrl+l' : 'cmd+l', purpose: 'Address' }
+  const type = { ...named('Address', 160), kind: 'type', value: 'Colors' }
+  const sim = scenario('full', [{ actions: [shortcut, type] }, done], { initialPid: 20, goal: 'Search for Colors' })
+  sim.driver.focusedField = () => ({ role: 'AXTextField', x: 100, y: 120 })
+  sim.driver.inspect = () => ({ app: 'Browser', pid: 20, role: 'AXTextField', identity: 'existing',
+    window: 'w', focused: true, secure: false, name: 'Address' })
+  await sim.run()
+  assert.deepEqual(sim.events, ['shortcut'])
+})
+
+test('a rolling plan from a moving page is discarded before dispatch', async () => {
+  const sim = tabs(pages, { changeAt: 2, transport: call => answer(call === 1 ? { actions: pages }
+    : call === 2 ? named('Other', 330) : done) })
+  await sim.run()
+  assert.equal(sim.observations.length, 3)
+  assert.deepEqual(sim.events, ['click', 'click', 'click'])
+})
+
+test('queue never treats a sensitive control as routine even with full access', async () => {
+  const deleteStep = named('Delete', 500)
+  const sim = scenario('full', [{ actions: [pages[0], deleteStep] }, done])
+  sim.driver.inspect = x => ({ role: 'AXButton', app: 'Chat', pid: 10, window: 'w',
+    name: x === 160 ? 'General' : 'Delete', focused: false, secure: false })
+  sim.driver.find = name => [{ name, x: name === 'General' ? 160 : 400, y: 300 }]
+  sim.driver.perform = kind => { sim.events.push(kind); return true }
+  await sim.run()
+  assert.deepEqual(sim.events, ['click'])
+})
+
+test('malformed buffered plans cannot smuggle approval, completion, text or a fifth action', async () => {
+  const first = pages[0]
+  const type = { ...first, kind: 'type', value: 'Colors' }
+  for (const bad of [
+    { actions: [...pages, first, first] }, { actions: [first, done] }, { actions: pages, approved: true },
+    { actions: [first, { ...type, value: 'unrequested' }] }, { actions: [first, type, pages[1]] },
+    { actions: [first, { ...pages[1], kind: 'key', value: 'enter' }] }, { actions: [first, submit] }
+  ]) {
+    const sim = tabs(pages, { transport: call => answer(call === 1 ? bad : done) })
+    await sim.run()
+    assert.deepEqual(sim.events, [])
+  }
+})
+
+test('the next click uses the live accessible center even with zero coordinates in the stream', async () => {
+  const sim = tabs([pages[0], { ...pages[1], x: 0, y: 0 }])
+  const points: number[] = []
+  sim.driver.perform = (kind, x) => { sim.events.push(kind); points.push(x); return true }
+  await sim.run()
+  assert.deepEqual(points, [160, 400])
+})
+
+test('a protected field always stops a batched editor action at the native boundary', async () => {
+  const sim = tabs()
+  const inspect = sim.driver.inspect
+  sim.driver.inspect = (x, y) => ({ ...inspect(x,y)!, secure: !!sim.events.length })
+  await assert.rejects(sim.run(), { code: 'secureField' })
+  assert.deepEqual(sim.events, ['click'])
+})
+
+test('a content field named Address cannot impersonate the browser toolbar', async () => {
+  for (const toolbar of [false, true]) {
+    const shortcut = { kind: 'shortcut', value: process.platform === 'win32' ? 'ctrl+l' : 'cmd+l', purpose: 'Address' }
+    const type = { ...named('Address', 0), kind: 'type', value: 'Colors', y: 0 }
+    const sim = scenario('smart', [{ kind: 'actions', actions: [shortcut, type] }, done],
+      { initialPid: 20, goal: 'Search for Colors' })
+    sim.driver.focusedField = () => sim.events.length ? { role: 'AXTextField', x: 100, y: 120 } : null
+    sim.driver.inspect = () => ({ app: 'Browser', pid: 20, role: 'AXTextField', identity: 'new', toolbar,
+      window: 'w', focused: true, secure: false, name: 'Address' })
+    sim.driver.perform = kind => { sim.events.push(kind); return true }
+    await sim.run()
+    assert.deepEqual(sim.events, toolbar ? ['shortcut', 'type'] : ['shortcut'])
+  }
 })

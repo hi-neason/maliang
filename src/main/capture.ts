@@ -1,4 +1,6 @@
 import { desktopCapturer, nativeImage, systemPreferences, type Display, type NativeImage } from 'electron'
+import { startMacStream } from './macStream'
+import { startWindowsStream } from './windowsStream'
 import { maskBounds } from '../masking'
 import type { Mark } from '../shared'
 import { AppError } from './errors'
@@ -20,29 +22,48 @@ export async function captureImage(display: Display, masks: Mark[] = [], maxEdge
   try {
     const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize })
     if (mac && status() !== 'granted') throw new PermissionError()
-    let frame = sources.find(source => source.display_id === String(display.id))?.thumbnail
-    if (!frame || frame.isEmpty()) throw new Error()
-    const size = frame.getSize()
-    if (Math.abs(size.width * height / (size.height * width) - 1) > 0.015) throw new Error()
-    if (masks.length) {
-      // A capture backend may omit overlay windows. Overwrite the pixels before JPEG encoding.
-      const pixels = frame.toBitmap()
-      if (pixels.length !== size.width * size.height * 4) throw new Error()
-      const block = Buffer.from([32, 32, 32, 255])
-      for (const mask of masks) {
-        const box = maskBounds(mask, size)
-        for (let row = box.y; row < box.y + box.height; row++) {
-          const start = (row * size.width + box.x) * 4
-          pixels.fill(block, start, start + box.width * 4)
-        }
-      }
-      frame = nativeImage.createFromBitmap(pixels, size)
-      if (frame.isEmpty()) throw new Error()
-    }
-    return frame
+    const frame = sources.find(source => source.display_id === String(display.id))?.thumbnail
+    return protectFrame(frame, display, masks)
   } catch {
     if (mac && status() !== 'granted') throw new PermissionError()
     throw new AppError('capture')
+  }
+}
+
+// Both capture backends must erase privacy covers before encoding or cropping.
+function protectFrame(frame: NativeImage | undefined, display: Display, masks: Mark[]) {
+  const { width, height } = display.bounds
+  if (!frame || frame.isEmpty()) throw new Error()
+  const size = frame.getSize()
+  if (Math.abs(size.width * height / (size.height * width) - 1) > 0.015) throw new Error()
+  if (masks.length) {
+    // A capture backend may omit overlay windows. Overwrite the pixels before JPEG encoding.
+    const pixels = frame.toBitmap()
+    if (pixels.length !== size.width * size.height * 4) throw new Error()
+    const block = Buffer.from([32, 32, 32, 255])
+    for (const mask of masks) {
+      const box = maskBounds(mask, size)
+      for (let row = box.y; row < box.y + box.height; row++) {
+        const start = (row * size.width + box.x) * 4
+        pixels.fill(block, start, start + box.width * 4)
+      }
+    }
+    frame = nativeImage.createFromBitmap(pixels, size)
+    if (frame.isEmpty()) throw new Error()
+  }
+  return frame
+}
+
+export async function startTaskCapture(display: Display, masks: Mark[], signal: AbortSignal) {
+  const open = process.platform === 'darwin' ? startMacStream : startWindowsStream
+  const source = await open(display, 1600, signal)
+  return {
+    close: source.close,
+    async read(fresh: boolean) {
+      const frame = await source.read(fresh)
+      signal.throwIfAborted()
+      if (frame) return protectFrame(frame, display, masks)
+    }
   }
 }
 

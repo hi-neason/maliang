@@ -63,7 +63,11 @@ Click the brush beside the prompt to reopen Settings. On macOS, you can also use
 
 ### How tasks run
 
-You can describe the outcome without memorizing commands or listing clicks. The model uses your request and the current screenshot to choose one step at a time. It can activate an app, click, scroll, type in a focused field, press a key or ask you to choose a target. It checks the screen again to continue, report completion or explain what blocked it.
+You can describe the outcome without memorizing commands or listing clicks. The model uses your request and the current screen to choose actions. It can activate an app, click, scroll, type in a focused field, press a key or ask you to choose a target.
+
+**Continuous actions.** The model can plan up to four routine actions in one window, such as focusing a search field and typing your exact query, or clicking a series of named controls. With streaming providers, Maliang can start while the model generates the remaining actions. It checks the foreground window, target and approval policy at every step. Subsequent clicks require a unique live name match. Typing requires the same verified editor to have focus. If a check fails, Maliang discards the remaining actions and observes again or stops. Confirmations, app switches, sends and final verification are handled separately.
+
+**Screen refreshes.** If the display changes significantly before input, Maliang checks the target window and gives short animations time to settle. If the target still changes and no input was sent for that step, Maliang discards the plan and any approval, then locates the target again up to twice. Switching to another application or taking over stops further input.
 
 **Successful tasks automatically mark their results.** By default, Maliang draws a green rectangle around text or search results, or a circle around a small icon or toggle, with a short caption alongside it. You can explicitly request other styles such as underlining. For a launch-only task, Maliang verifies the foreground app locally and labels its window outline. If the window is on another display or its bounds are unavailable, a caption identifies the foreground app. Blocked, failed and cancelled tasks add no completion marks. Undo removes annotations without reversing desktop actions. Marks beyond the 32 editable slots remain visible until the next redraw.
 
@@ -129,8 +133,8 @@ Request red, orange, green, blue, purple, yellow, cyan, pink, white or black. An
 
 ## Privacy and masking
 
-- **What leaves your device.** Annotation requests usually send a JPEG of the target display, your instruction and the current marks, including coordinates and note text. For a recognized single-target explanation such as “Explain this code” after marking line 14, Maliang sends only a close-up of the target and your instruction. Arrows, multiple targets and combined edits can still require the full screen. Maliang does not continuously record or save screenshots. Your provider's retention policy applies.
-- **Computer Use.** The same model receives task instructions, screenshots, action history, optional target close-ups and free-form clarifications. Hide unrelated content across the entire display before starting. Approval prompts cannot guarantee that the model will detect every sensitive action.
+- **What leaves your device.** Annotation requests usually send a JPEG of the target display, your instruction and the current marks, including coordinates and note text. For a recognized single-target explanation such as “Explain this code” after marking line 14, Maliang sends only a close-up of the target and your instruction. Arrows, multiple targets and combined edits can still require the full screen. Annotations capture images on demand. Maliang does not save screenshots to disk. Your provider's retention policy applies.
+- **Computer Use.** When a task first needs a screen observation, Maliang starts a local stream of the target display. It keeps the latest frame for checks, falls back to individual screenshots if needed, and stops the stream on completion or cancellation. Only selected images are sent. A planning request already sent may be discarded if the page changes. The same model receives task instructions, screenshots, action history, optional target close-ups and free-form clarifications. Hide unrelated content across the entire display before starting. Approval prompts cannot guarantee that the model will detect every sensitive action.
 - **What the model can see.** It needs the original image to find new targets. On later requests, Maliang overwrites pixels within existing mosaic and solid masks before encoding the JPEG. Newly visible or missed content can still reach the provider.
 - **What viewers can see.** A mosaic uses opaque generated blocks independent of the source pixels. Solid redaction uses black. Both cover only the desktop overlay. Sharing the underlying application window directly can expose the original content.
 - **What stays local.** Settings live in `model.json` under Electron's `userData` directory. Electron `safeStorage` encrypts the API key. Changing the endpoint requires entering the key again.
@@ -139,7 +143,7 @@ Request red, orange, green, blue, purple, yellow, cyan, pink, white or black. An
 
 ## Development
 
-Maliang uses Electron, React, TypeScript and SVG. [Capture](src/main/capture.ts) prepares a single frame, the [vision client](src/main/vision.ts) validates model output, and the [overlay](src/renderer/Overlay.tsx) projects coordinates from a 0–1000 range to the display. Follow-up requests update only the affected marks. Translations live in [src/locales](src/locales).
+Maliang uses Electron, React, TypeScript and SVG. [Capture](src/main/capture.ts) supports individual screenshots and task-scoped screen streams, the [action queue](src/main/computer/queue.ts) receives streamed plans, the [vision client](src/main/vision.ts) validates model output, and the [overlay](src/renderer/Overlay.tsx) projects coordinates from a 0–1000 range to the display. Follow-up requests update only the affected marks. Translations live in [src/locales](src/locales).
 
 `npm run dev` restarts the app after changes to `src/`, `native/` or `resources/`. A restart discards marks, history and unsent text. Saved settings persist. Press Ctrl+C to stop the development process.
 
@@ -148,6 +152,7 @@ Maliang uses Electron, React, TypeScript and SVG. [Capture](src/main/capture.ts)
 | `npm run typecheck` | Check TypeScript types. |
 | `npm test` | Run geometry, pen rendering and model protocol tests. |
 | `npm run test:desktop` | Run the Electron smoke test with a simulated screen, temporary configuration and local model stub. Quit the development instance first. |
+| `npx --no-install electron tests/windowsStream.cjs` | Test isolation, frame updates and cancellation with synthetic video, without capturing the desktop. |
 | `npm run test:windows` | Exercise real clicks, typing, scrolling, password protection and cancellation in a separate Windows fixture. Leave the mouse and keyboard idle. |
 | `npm run build` | Type-check and compile to `out/`. This does not produce an installer. |
 

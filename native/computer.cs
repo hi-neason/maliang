@@ -54,11 +54,10 @@ public static class MaliangDesktop {
     }
     sealed class Target {
         public int pid;
-        public string app, window, role, name;
+        public string app, window, role, name, identity; // Local UIA runtime ID, never sent to the model.
         public bool secure, focused, newDocument, readOnly;
         // Private details are retained for one recheck, never serialized.
         internal Rect bounds;
-        internal string identity;
         internal InvokePattern invoke;
         internal int x, y;
         internal bool keyboard;

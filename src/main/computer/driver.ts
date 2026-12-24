@@ -1,11 +1,4 @@
-import { app } from 'electron'
-import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { mkdir, readFile, rename, rm } from 'node:fs/promises'
-import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
-import { promisify } from 'node:util'
+import { loadMacAddon } from '../macAddon'
 import { windowsDriver } from './windows'
 import type { Shortcut, Step } from './planner'
 
@@ -13,6 +6,9 @@ export interface Target {
   pid: number
   app: string
   window: string
+  /** Opaque, short-lived native element identity. Never sent to the planner. */
+  identity?: string
+  toolbar?: boolean
   role: string
   name: string
   secure: boolean
@@ -24,13 +20,21 @@ export interface Target {
 
 export type Application = { path: string; names: string[]; aliases?: string[]; id?: string }
 
+export interface ChangeWatch {
+  version(): number
+  wait(version: number, timeoutMs: number, signal: AbortSignal): Promise<void>
+  close(): void
+}
+
 export interface Driver {
+  watchChanges?(): ChangeWatch | undefined
   front(): number
   frontName(): string
   frontPath(): string
   frontBounds(): Electron.Rectangle | null
   applications(): Application[]
   inputCount(): number
+  postedClick?(): boolean
   isBrowser(): boolean
   openSearch(pid: number, address: string): boolean
   shortcut(pid: number, value: Shortcut['value']): boolean
@@ -40,13 +44,13 @@ export interface Driver {
   find(name: string): { x: number; y: number; name: string }[] | null
   windowAt(x: number, y: number): Pick<Target, 'pid' | 'app' | 'window'> | null
   inspect(x: number, y: number, keyboardTarget?: boolean): Target | null
-  perform(kind: Step['kind'], x: number, y: number, value: string): boolean | 'changed' | 'unverified'
+  perform(kind: Step['kind'], x: number, y: number, value: string, focusEditor?: boolean): boolean | 'changed' | 'unverified'
 }
 
 // Windows isolates UI Automation in a child process because an accessibility
 // provider can block indefinitely. The macOS addon remains synchronous.
-export type TaskDriver = {
-  [K in keyof Driver]: (...args: Parameters<Driver[K]>) => ReturnType<Driver[K]> | Promise<ReturnType<Driver[K]>>
+export type TaskDriver = Pick<Driver, 'watchChanges' | 'postedClick'> & {
+  [K in Exclude<keyof Driver, 'watchChanges' | 'postedClick'>]: (...args: Parameters<Driver[K]>) => ReturnType<Driver[K]> | Promise<ReturnType<Driver[K]>>
 }
 
 export function supportsComputer(platform: NodeJS.Platform, version: string) {
@@ -56,34 +60,54 @@ export function supportsComputer(platform: NodeJS.Platform, version: string) {
   return platform === 'win32' && (major > 10 || (major === 10 && build >= 15063))
 }
 
-// Load the adapter into the main process so macOS checks Maliang's permissions.
-// The annotation-only path does not depend on a compiler or Accessibility.
-async function load(): Promise<Driver> {
-  const root = app.getAppPath()
-  const loadNative = createRequire(join(root, 'package.json'))
-  const source = join(root, 'native/computer.mm')
-  const key = createHash('sha256').update(await readFile(source)).update(process.arch).digest('hex').slice(0, 16)
-  const cache = join(root, 'node_modules/.cache/maliang')
-  const file = join(cache, 'computer-' + key + '.node')
-  if (!existsSync(file)) {
-    const node = process.env.npm_node_execpath
-    if (!node) throw new Error('Start from npm run dev to locate Node headers.')
-    const headers = resolve(dirname(node), '../include/node')
-    const temp = file + '.' + process.pid
-    await mkdir(cache, { recursive: true })
-    try {
-      await promisify(execFile)('/usr/bin/clang++', [
-        '-std=c++17', '-fobjc-arc', '-fblocks', '-bundle', '-undefined', 'dynamic_lookup',
-        '-arch', process.arch === 'arm64' ? 'arm64' : 'x86_64',
-        '-I', headers, '-framework', 'AppKit', '-framework', 'ApplicationServices',
-        '-framework', 'CoreGraphics', source, '-o', temp
-      ], { timeout: 60_000 })
-      await rename(temp, file)
-    } finally {
-      await rm(temp, { force: true })
+// Notifications are wakeups only. The caller still has to verify the live target.
+export function watchChanges(subscribe: (notify: () => void) => (() => void) | undefined): ChangeWatch | undefined {
+  let version = 0
+  let closed = false
+  const waiting = new Set<() => void>()
+  const stop = subscribe(() => {
+    if (closed) return
+    version++
+    for (const wake of waiting) wake()
+  })
+  if (!stop) return
+  return {
+    version: () => version,
+    async wait(since, timeoutMs, signal) {
+      signal.throwIfAborted()
+      if (closed || version !== since || timeoutMs <= 0) return
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(wake, timeoutMs)
+        function wake() {
+          clearTimeout(timer)
+          signal.removeEventListener('abort', wake)
+          waiting.delete(wake)
+          if (signal.aborted) reject(signal.reason)
+          else resolve()
+        }
+        waiting.add(wake)
+        signal.addEventListener('abort', wake, { once: true })
+      })
+    },
+    close() {
+      if (closed) return
+      closed = true
+      for (const wake of waiting) wake()
+      stop()
     }
   }
-  return loadNative(file) as Driver
+}
+
+async function load(): Promise<Driver> {
+  const driver = await loadMacAddon<Driver & {
+    startObserving(notify: () => void): number
+    stopObserving(token: number): void
+  }>('computer')
+  driver.watchChanges = () => watchChanges(notify => {
+    const token = driver.startObserving(notify)
+    if (token) return () => driver.stopObserving(token)
+  })
+  return driver
 }
 
 let cached: Promise<Driver> | undefined
