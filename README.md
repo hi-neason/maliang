@@ -138,6 +138,7 @@ Request red, orange, green, blue, purple, yellow, cyan, pink, white or black. An
 - **What the model can see.** It needs the original image to find new targets. On later requests, Maliang overwrites pixels within existing mosaic and solid masks before encoding the JPEG. Newly visible or missed content can still reach the provider.
 - **What viewers can see.** A mosaic uses opaque generated blocks independent of the source pixels. Solid redaction uses black. Both cover only the desktop overlay. Sharing the underlying application window directly can expose the original content.
 - **What stays local.** Settings live in `model.json` under Electron's `userData` directory. Electron `safeStorage` encrypts the API key. Changing the endpoint requires entering the key again.
+- **Task logs.** Right-click the tray icon and choose **Open task log folder**. Maliang keeps one JSONL file for each of the last 30 Computer Use tasks in `userData/logs/computer-use`. Logs contain steps, timings, process IDs, control types, coordinates, action results and reasons for stopping. They exclude screenshots, instructions, contact names, typed text, raw model replies and API keys. Maliang never uploads these files.
 
 **Check the result before presenting.** Marks stay at fixed coordinates on one display. Clear and reapply them after scrolling, moving a window or switching pages. The model can miss sensitive content or misplace a mark, especially around small text and dense tables. Protected windows may be unavailable. The current limit is 32 marks.
 

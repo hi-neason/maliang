@@ -128,6 +128,8 @@ test('the model chooses an app from an unrestricted natural language goal, paths
   const run = (data: unknown) => plan(config, 'I need to catch up on project chats', 'frame', [], [],
     new AbortController().signal, async () => reply(data))
   assert.deepEqual(await run(open), open)
+  assert.deepEqual(await run({ ...open, finishOnActivation: true }), open)
+  await assert.rejects(run({ ...open, finishOnActivation: 'true' }))
   assert.deepEqual(resolveApplication(open.name, [app]), [app])
   assert.deepEqual(resolveApplication('dingtalk', [app]), [app])
   assert.equal(resolveApplication('DingTalk', [app, { ...app, path: '/other/DingTalk.app' }]).length, 2)

@@ -3,6 +3,7 @@ import test from 'node:test'
 import type { Display, NativeImage } from 'electron'
 import { defaultAppearance, type ApprovalMode, type Mark, type TaskStatus } from '../src/shared'
 import type { Driver } from '../src/main/computer/driver'
+import type { TaskTrace } from '../src/main/computer/taskLog'
 import { runComputerTask } from '../src/main/computer/runner'
 
 // A changed synthetic frame stands in for an editor clearing after a click.
@@ -24,7 +25,8 @@ const done = { kind: 'done', summary: 'New message visible', marks: [proof] }
 function scenario(approvalMode: ApprovalMode, decisions: object[], options: {
   goal?: string; initialPid?: number; interruptAt?: number; switchAt?: number; changeAt?: number; marks?: Mark[]
   blankCaptures?: number; signal?: AbortSignal; transport?: (call: number, init: RequestInit) => Response | Promise<Response>
-  backgroundRefresh?: boolean; flashAtCapture?: number
+  backgroundRefresh?: boolean; flashAtCapture?: number; focusRepaint?: boolean
+  trace?: TaskTrace; searchFrame?: () => number
 } = {}) {
   let pid = options.initialPid ?? 10
   let inputs = 0
@@ -50,6 +52,7 @@ function scenario(approvalMode: ApprovalMode, decisions: object[], options: {
     display: { bounds: { x: 0, y: 0, width: 800, height: 600 } } as Display,
     goal: options.goal ?? 'Send the draft. Open Browser and search Baidu for books.', marks: options.marks ?? [],
     signal: options.signal ?? AbortSignal.timeout(10000),
+    trace: options.trace,
     transport: async (_, init) => {
       observations.push(captures.length)
       count++
@@ -66,8 +69,20 @@ function scenario(approvalMode: ApprovalMode, decisions: object[], options: {
     open: async () => { events.push('open_app'); pid = 20; return '' },
     captureImage: async () => {
       captures.push(pid)
+      if (options.searchFrame && events.includes('type')) {
+        const shade = options.searchFrame()
+        const image = frame(shade)
+        // Early caret/text repaint alone changes a few pixels, before rows load.
+        if (!shade) image.toBitmap().fill(255, 0, 43 * 4)
+        return image
+      }
       if (events.includes('web_search') && captures.length <= (options.blankCaptures ?? 0) + 1) return frame(255, true)
       const shade = 60 * events.filter(item => !item.startsWith('approve-')).length
+      if (options.focusRepaint && count > 1 && events.length === 1) {
+        const image = frame(shade)
+        image.crop = rect => rect.width === 96 ? frame(shade + 80) : image
+        return image
+      }
       if (captures.length === options.flashAtCapture) return frame(shade + 80)
       if (options.backgroundRefresh) {
         const image = frame(shade + count * 50)
@@ -99,6 +114,67 @@ test('an already active app gets the same local outline without a second launch'
   assert.equal(result.marks[0].type, 'rect')
   assert.deepEqual(events, [])
   assert.deepEqual(captures, [])
+})
+
+test('a moving window is outlined only after its bounds settle, without a screenshot', async () => {
+  const sim = scenario('full', [], { initialPid: 20, goal: '打开浏览器' })
+  const positions = [520, 320, 20, 20]
+  sim.driver.frontBounds = () => ({ x: positions.shift() ?? 20, y: 10, width: 720, height: 540 })
+  const result = await sim.run()
+  assert.equal(result.marks[0].x1, 31.25)
+  assert.equal(result.marks[0].x2, 918.75)
+  assert.deepEqual(sim.captures, [])
+})
+
+test('a planner cannot end a compound task by activating an app, even when it is already active', async () => {
+  for (const initialPid of [10, 20]) {
+    const sim = scenario('smart', [{ kind: 'open_app', name: '钉钉', finishOnActivation: true }, submit, done],
+      { initialPid, goal: '用钉钉给指定联系人发送消息' })
+    sim.driver.applications = () => [{ names: ['钉钉'], path: '/Browser.app' }]
+    sim.driver.isBrowser = () => false
+    const result = await sim.run()
+    assert.equal(result.summary, done.summary)
+    assert.deepEqual(sim.events, [...(initialPid === 20 ? [] : ['open_app']), 'approve-click', 'click'])
+  }
+})
+
+test('an unpunctuated launch and message request reaches the planner intact in the target app', async () => {
+  const goal = '打开钉钉给老婆发送你好'
+  const inputs: { goal: string; history: object[] }[] = []
+  const sim = scenario('smart', [], { initialPid: 0, goal, transport: (call, init) => {
+    inputs.push(JSON.parse(JSON.parse(String(init.body)).messages[1].content[0].text))
+    return answer(call === 1 ? { kind: 'blocked', summary: 'Select recipient', marks: [] } : done)
+  } })
+  sim.driver.applications = () => [{ names: ['钉钉'], path: '/Browser.app' }]
+  sim.driver.isBrowser = () => false
+  assert.equal((await sim.run()).kind, 'blocked')
+  assert.deepEqual(sim.events, ['open_app'])
+  assert.equal(inputs[0].goal, goal)
+  assert.deepEqual(inputs[0].history, [{ kind: 'open_app', name: '钉钉' }])
+  assert.ok(sim.captures.length && sim.captures.every(pid => pid === 20))
+})
+
+test('a compound chat task continues through recipient selection, draft, approval and final verification', async () => {
+  const contact = { ...submit, target: '老婆', purpose: '选择联系人', risk: 'routine', x: 350, y: 270 }
+  const field = { ...contact, target: '输入框', purpose: '聚焦输入框', x: 620, y: 740 }
+  const type = { ...field, kind: 'type', value: '你好', purpose: '输入原文' }
+  const sim = scenario('smart', [contact, { actions: [field, type] }, submit, done],
+    { initialPid: 0, goal: '打开钉钉给老婆发送你好' })
+  sim.driver.applications = () => [{ names: ['钉钉'], path: '/Browser.app' }]
+  sim.driver.isBrowser = () => false
+  sim.driver.frontName = () => '钉钉'
+  sim.driver.focusedField = () => sim.events.includes('focus') ? { role: 'AXTextArea', x: 496, y: 444 } : null
+  sim.driver.inspect = x => ({ pid: 20, app: '钉钉', window: 'w', secure: false,
+    ...(x === 280 ? { role: 'AXRow', name: '老婆', focused: false }
+      : x === 496 ? { role: 'AXTextArea', name: '', identity: 'editor', focused: sim.events.includes('focus') }
+        : { role: 'AXButton', name: 'Send', focused: false }) })
+  sim.driver.perform = (kind, x, _y, value) => {
+    sim.events.push(kind === 'type' ? value : x === 280 ? 'contact' : x === 496 ? 'focus' : 'send')
+    return x === 200 ? 'unverified' : true
+  }
+  assert.equal((await sim.run()).summary, done.summary)
+  assert.deepEqual(sim.events, ['open_app', 'contact', 'focus', '你好', 'approve-click', 'send'])
+  assert.equal(sim.observations.length, 4)
 })
 
 test('a completed task requires a visible drawing and repairs invalid marks in read-only mode', async () => {
@@ -384,6 +460,80 @@ test('fast path binds literal text to the same newly focused editor', async () =
   }
 })
 
+test('separate click and type plans tolerate focus repaint only on the exact same editor', async () => {
+  const field = named('Search', 200)
+  const type = { ...field, kind: 'type', value: 'Colors' }
+  for (const switched of [false, true]) {
+    const sim = scenario('smart', [field, type, done], { goal: 'Find Colors', focusRepaint: true })
+    sim.driver.focusedField = () => sim.events.length ? { role: 'AXTextArea', x: 160, y: 300 } : null
+    sim.driver.inspect = () => ({ pid: 10, app: 'Chat', role: 'AXTextArea', window: 'w', name: '',
+      focused: !!sim.events.length, secure: false, identity: switched && sim.events.length ? 'other' : 'search' })
+    sim.driver.perform = kind => { sim.events.push(kind); return true }
+    await sim.run()
+    assert.deepEqual(sim.events, switched ? ['click'] : ['click', 'type'])
+  }
+})
+
+test('a delayed focus notification does not drop the pending literal input', async () => {
+  const field = named('Search', 200)
+  const sim = tabs([field, { ...field, kind: 'type', value: 'Colors' }])
+  let reads = 0
+  sim.driver.focusedField = () => sim.events.length && ++reads > 1 ? { role: 'AXTextArea', x: 160, y: 300 } : null
+  sim.driver.inspect = () => ({ pid: 10, app: 'Chat', window: 'w', role: 'AXTextArea',
+    identity: 'search', name: '', focused: !!sim.events.length, secure: false })
+  await sim.run()
+  assert.deepEqual(sim.events, ['click', 'type'])
+})
+
+test('a transient obstruction before a click discards the plan and obtains fresh approval', async () => {
+  const sim = scenario('smart', [submit, submit, done])
+  let attempts = 0
+  sim.driver.perform = kind => {
+    if (!attempts++) return 'obscured'
+    sim.events.push(kind)
+    return true
+  }
+  await sim.run()
+  assert.deepEqual(sim.events, ['approve-click', 'approve-click', 'click'])
+})
+
+test('an uncertain native failure reports the step without replaying input', async () => {
+  for (const throws of [true, false]) {
+    const sim = scenario('smart', [submit, submit])
+    sim.driver.perform = kind => {
+      sim.events.push(kind)
+      if (throws) throw new Error('private driver message')
+      return false
+    }
+    await assert.rejects(sim.run(), { code: 'failed', action: { number: 1, kind: 'click' } })
+    assert.deepEqual(sim.events, ['approve-click', 'click'])
+  }
+})
+
+test('a persistent obstruction stops after two fresh plans without clicking through', async () => {
+  const reasons: string[] = []
+  const sim = scenario('smart', [submit, submit, submit, submit], {
+    trace: (event, fields) => { if (event === 'dispatched' && fields?.obstruction) reasons.push(fields.obstruction) }
+  })
+  sim.driver.perform = () => 'obscured'
+  sim.driver.clickBlockReason = () => 'windowLevel'
+  await assert.rejects(sim.run(), { code: 'obscured', action: { number: 1, kind: 'click' } })
+  assert.deepEqual(sim.events, ['approve-click', 'approve-click', 'approve-click'])
+  assert.deepEqual(reasons, ['windowLevel', 'windowLevel', 'windowLevel'])
+})
+
+test('driver refusals during typing report the reason and never repeat input', async () => {
+  const type = { ...named('Search', 200), kind: 'type', value: 'Colors' }
+  for (const code of ['access', 'readOnlyField', 'secureField', 'interrupted'] as const) {
+    const sim = scenario('smart', [type, type], { goal: 'Find Colors' })
+    sim.driver.inspect = () => ({ pid: 10, app: 'Chat', window: 'w', role: 'AXTextArea',
+      name: '', focused: true, secure: false })
+    sim.driver.perform = () => code
+    await assert.rejects(sim.run(), { code, action: { number: 1, kind: 'type' } })
+    assert.equal(sim.observations.length, 1)
+  }
+})
+
 const answer = (data: unknown) => Response.json({ choices: [{ message: { content: JSON.stringify(data) } }] })
 const chunk = (content: string) => Buffer.from('data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n\n')
 
@@ -522,4 +672,139 @@ test('a content field named Address cannot impersonate the browser toolbar', asy
     await sim.run()
     assert.deepEqual(sim.events, toolbar ? ['shortcut', 'type'] : ['shortcut'])
   }
+})
+
+test('diagnostics distinguish denied shortcuts, repeated clicks and no new input', async () => {
+  const traces: { event: string; reason?: string; code?: string; result?: string | boolean }[] = []
+  const trace: TaskTrace = (event, fields) => traces.push({ event, ...fields })
+  const search = { kind: 'shortcut', value: process.platform === 'win32' ? 'ctrl+f' : 'cmd+f', purpose: 'Find' }
+  const sim = scenario('smart', [search, search, search], { trace })
+  await assert.rejects(sim.run(), { code: 'duplicate' })
+  assert.equal(traces.filter(t => t.reason === 'nonBrowser').length, 3)
+  assert.equal(traces.some(t => t.event === 'dispatch'), false)
+  assert.equal(traces.at(-1)?.code, 'duplicate')
+  traces.length = 0
+  const clicks = scenario('smart', [pages[0], pages[0], pages[0]], { trace })
+  clicks.driver.inspect = () => ({ role: 'AXButton', pid: 10, window: 'w', name: 'General',
+    app: 'Chat', secure: false, focused: false })
+  clicks.driver.perform = kind => { clicks.events.push(kind); return true }
+  await assert.rejects(clicks.run(), { code: 'duplicate' })
+  assert.equal(traces.filter(t => t.reason === 'repeatedInput').length, 2)
+  assert.equal(traces.filter(t => t.event === 'dispatch').length, 1)
+  assert.equal(traces.at(-1)?.result, 'failed')
+})
+
+test('an already active app in an explicit launch is not a failed model attempt', async () => {
+  const trace: string[] = []
+  const open = { kind: 'open_app', name: '钉钉' }
+  const sim = scenario('smart', [open, { kind: 'blocked', summary: 'Waiting for a contact', marks: [] }],
+    { initialPid: 20, goal: '打开钉钉，找到测试联系人', trace: (event, fields) => trace.push(fields?.reason ?? event) })
+  sim.driver.applications = () => [{ names: ['钉钉'], path: '/Browser.app' }]
+  sim.driver.isBrowser = () => false
+  assert.equal((await sim.run()).kind, 'blocked', trace.join(' -> '))
+  assert.deepEqual(sim.events, [])
+  assert.equal(trace.filter(item => item === 'repeatedApp').length, 1)
+  assert.equal(trace.filter(item => item === 'plan').length, 2)
+  const loop = scenario('smart', [open, open], { initialPid: 20, goal: '打开钉钉，找到测试联系人' })
+  loop.driver.applications = sim.driver.applications
+  loop.driver.isBrowser = sim.driver.isBrowser
+  await assert.rejects(loop.run(), { code: 'duplicate' })
+  assert.deepEqual(loop.events, [])
+})
+
+test('provider failures report HTTP status and plan timing without private request or response data', async () => {
+  const rows: { event: string; plan?: number; status?: number; durationMs?: number; code?: string }[] = []
+  const sim = scenario('smart', [], {
+    goal: 'private-goal',
+    trace: (event, fields) => rows.push({ event, ...fields }),
+    transport: () => new Response('private-provider-error', { status: 429 })
+  })
+  await assert.rejects(sim.run(), { key: 'rateLimit' })
+  assert.deepEqual(rows.map(row => row.event), ['start', 'capture', 'plan', 'http', 'response', 'end'])
+  assert.equal(rows[3].status, 429)
+  assert.equal(rows[4].plan, rows[3].plan)
+  assert.ok(Number.isFinite(rows[4].durationMs))
+  assert.equal(rows[5].code, 'rateLimit')
+  assert.doesNotMatch(JSON.stringify(rows), /private-|example.org|image_url/)
+  assert.deepEqual(sim.events, [])
+})
+
+function lookup(replies: object[], options: { goal?: string; signal?: AbortSignal; abort?: () => void; late?: boolean } = {}) {
+  const type = { ...named('Search', 491), kind: 'type', value: 'Taylor', y: 124 }
+  const requests: { system: string; stream: boolean; shade: number }[] = []
+  const traces: { event: string; reason?: string; issue?: string; verifyOnly?: boolean }[] = []
+  let waits = 0
+  const sim = scenario('full', [], {
+    goal: options.goal ?? '打开钉钉，找到Taylor', signal: options.signal,
+    trace: (event, fields) => traces.push({ event, ...fields }),
+    transport: (call, init) => {
+      const { stream, messages } = JSON.parse(String(init.body))
+      const url = messages[1].content[1].image_url.url
+      requests.push({ system: messages[0].content, stream, shade: Buffer.from(url.split(',')[1], 'base64')[0] })
+      return answer(call === 1 ? type : replies.shift())
+    },
+    searchFrame: () => options.late && requests.length >= 2 ? 220 : waits < 3 ? 0 : 100
+  })
+  sim.driver.applications = () => [{ names: ['钉钉'], path: '/Chat.app' }]
+  sim.driver.inspect = () => ({ role: 'AXTextField', app: 'Chat', pid: 10, window: 'w', name: '',
+    focused: true, secure: false })
+  sim.driver.focusedField = () => ({ role: 'AXTextField', x: 393, y: 74 })
+  sim.driver.perform = kind => { sim.events.push(kind); return true }
+  sim.driver.watchChanges = () => ({ version: () => 0, close: () => {}, wait: async () => {
+    if (++waits === 2) options.abort?.()
+  } })
+  return { ...sim, requests, traces }
+}
+
+test('a find-only request waits past the input repaint, then verifies the matching row without more actions', async () => {
+  const sim = lookup([done])
+  assert.equal((await sim.run()).kind, 'done')
+  assert.deepEqual(sim.events, ['type'])
+  assert.equal(sim.requests.length, 2)
+  assert.equal(sim.requests[1].shade, 100)
+  assert.match(sim.requests[1].system, /Read only/)
+  assert.match(sim.requests[1].system, /result row/)
+  assert.equal(sim.requests[1].stream, false)
+  assert.ok(sim.traces.some(row => row.event === 'wait' && row.reason === 'settled'))
+})
+
+test('a result arriving during a negative lookup verdict triggers a fresh read, never another input', async () => {
+  const sim = lookup([{ kind: 'blocked', summary: 'Still loading', marks: [] }, done], { late: true })
+  assert.equal((await sim.run()).kind, 'done')
+  assert.deepEqual(sim.requests.map(r => r.shade), [0, 100, 220])
+  assert.deepEqual(sim.events, ['type'])
+})
+
+test('lookup waits can be cancelled and a compound request still allows the next planned step', async () => {
+  const controller = new AbortController()
+  const cancelled = lookup([done], { signal: controller.signal, abort: () => controller.abort() })
+  await assert.rejects(cancelled.run(), { name: 'AbortError' })
+  assert.deepEqual(cancelled.events, ['type'])
+  assert.equal(cancelled.requests.length, 1)
+  const compound = lookup([done], { goal: '打开钉钉，找到Taylor，然后打开会话' })
+  await compound.run()
+  assert.equal(compound.requests[1].stream, true)
+})
+
+test('invalid lookup evidence retries read-only and records a safe diagnostic without dispatching a click', async () => {
+  const sim = lookup([{ ...done, marks: [] }, done])
+  await sim.run()
+  assert.deepEqual(sim.events, ['type'])
+  assert.ok(sim.traces.some(row => row.event === 'retry' && row.issue === 'evidence' && row.verifyOnly))
+  assert.deepEqual(sim.requests.map(r => r.stream), [true, false, false])
+  const action = lookup([submit])
+  await assert.rejects(action.run(), { code: 'unverified' })
+  assert.deepEqual(action.events, ['type'])
+})
+
+test('the typed query is not a search result and may only be corrected with a fresh read', async () => {
+  const field = { ...done, marks: [{ ...proof, type: 'rect', x1: 450, x2: 520, y1: 113, y2: 134 }] }
+  const sim = lookup([field, done])
+  const result = await sim.run()
+  assert.equal(sim.requests.length, 3)
+  assert.ok(result.marks[0].y1 > 150)
+  assert.deepEqual(sim.events, ['type'])
+  const repeated = lookup([field, field])
+  await assert.rejects(repeated.run(), { code: 'unverified' })
+  assert.deepEqual(repeated.events, ['type'])
 })

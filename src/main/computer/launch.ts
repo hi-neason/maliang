@@ -17,11 +17,13 @@ export function withDefaultBrowser(apps: Application[], path: string, platform =
 
 // An explicit app name can be resolved before a foreground window exists.
 // Only the name is consumed here. Additional work still needs a fresh observation.
-export function requestedLaunch(goal: string): OpenApp | undefined {
+export function requestedLaunch(goal: string): (OpenApp & { finishOnActivation: boolean }) | undefined {
   const command = /^(?:(?:请\s*)?(?:帮我\s*)?(?:打开|启动|切换到)\s*|(?:please\s+)?(?:open|launch|switch to)\s+(?:the\s+)?)(.+)$/iu.exec(goal.trim())
   if (!command) return
   const rest = command[1].trim().replace(/[。！？!.]+$/u, '')
-  const name = rest.split(/[,，、]|然后|并且?|搜索|搜一下|查找|\s+(?:and|then|to search)\s+/iu, 1)[0].trim()
+  // A recipient clause can follow the app without punctuation. The caller
+  // still resolves the entire candidate name against installed apps.
+  const name = rest.split(/[,，、]|然后|并且?|搜索|搜一下|查找|(?<!^)(?:给|向)(?=.+(?:发|说|写|传|打电话))|\s+(?:and|then|to search)\s+/iu, 1)[0].trim()
   if (!name || name.length > 100 || /[\\/:\p{Cc}\p{Cf}]/u.test(name)) return
   return { kind: 'open_app', name, finishOnActivation: name === rest }
 }

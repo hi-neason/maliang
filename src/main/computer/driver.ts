@@ -35,6 +35,7 @@ export interface Driver {
   applications(): Application[]
   inputCount(): number
   postedClick?(): boolean
+  clickBlockReason?(): string
   isBrowser(): boolean
   openSearch(pid: number, address: string): boolean
   shortcut(pid: number, value: Shortcut['value']): boolean
@@ -44,13 +45,16 @@ export interface Driver {
   find(name: string): { x: number; y: number; name: string }[] | null
   windowAt(x: number, y: number): Pick<Target, 'pid' | 'app' | 'window'> | null
   inspect(x: number, y: number, keyboardTarget?: boolean): Target | null
-  perform(kind: Step['kind'], x: number, y: number, value: string, focusEditor?: boolean): boolean | 'changed' | 'unverified'
+  // Only changed/obscured guarantee no input was posted and allow replanning.
+  perform(kind: Step['kind'], x: number, y: number, value: string, focusEditor?: boolean):
+    boolean | 'changed' | 'obscured' | 'unverified' | 'access' | 'interrupted' | 'secureField' | 'readOnlyField'
 }
 
 // Windows isolates UI Automation in a child process because an accessibility
 // provider can block indefinitely. The macOS addon remains synchronous.
-export type TaskDriver = Pick<Driver, 'watchChanges' | 'postedClick'> & {
-  [K in Exclude<keyof Driver, 'watchChanges' | 'postedClick'>]: (...args: Parameters<Driver[K]>) => ReturnType<Driver[K]> | Promise<ReturnType<Driver[K]>>
+type LocalMethods = 'watchChanges' | 'postedClick' | 'clickBlockReason'
+export type TaskDriver = Pick<Driver, LocalMethods> & {
+  [K in Exclude<keyof Driver, LocalMethods>]: (...args: Parameters<Driver[K]>) => ReturnType<Driver[K]> | Promise<ReturnType<Driver[K]>>
 }
 
 export function supportsComputer(platform: NodeJS.Platform, version: string) {

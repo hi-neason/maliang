@@ -54,6 +54,10 @@ test('an explicit launch consumes only the app name and preserves compound reque
     assert.deepEqual(requestedLaunch(goal), { kind: 'open_app', name: '浏览器', finishOnActivation: false })
   }
   assert.equal(requestedLaunch('请打开记事本。')?.finishOnActivation, true)
+  for (const goal of ['打开钉钉给老婆发送你好', '请打开钉钉 向同事发消息', '切换到钉钉，给朋友发送消息']) {
+    assert.deepEqual(requestedLaunch(goal), { kind: 'open_app', name: '钉钉', finishOnActivation: false })
+  }
+  assert.equal(requestedLaunch('打开向日葵')?.name, '向日葵')
   assert.equal(requestedLaunch('Open the browser and search for examples')?.name, 'browser')
   for (const goal of ['不要打开浏览器', '打开C:\\Apps\\chrome.exe', '点击打开浏览器按钮', 'open https://example.org']) {
     assert.equal(requestedLaunch(goal), undefined)

@@ -9,6 +9,7 @@ import { choiceIndex, needsInterpretation } from './computer/choices'
 import { getDriver, supportsComputer } from './computer/driver'
 import { windowsFocus } from './computer/windows'
 import { runComputerTask, TaskError } from './computer/runner'
+import { createTaskLog, ensureTaskLogFolder } from './computer/taskLog'
 import type { Step } from './computer/planner'
 import { defaultAppearance, isMask, promptOverhang, type Action, type AgentCursor, type LabelGap, type Mark, type Preferences, type PanelState, type TaskStatus, type TargetPoint, type View } from '../shared'
 import { annotate, testConnection } from './vision'
@@ -21,6 +22,8 @@ import { AppError, errorMessage } from './errors'
 // Respect the OS proxy for remote providers. Keep the renderer offline.
 const transport = (url: string, init: RequestInit) => net.fetch(url, init)
 const mac = process.platform === 'darwin'
+const taskLogFolder = () => join(app.getPath('userData'), 'logs', 'computer-use')
+const taskLogs = new Set<ReturnType<typeof createTaskLog>>()
 let focusOwner: ReturnType<typeof windowsFocus> | undefined
 let panel: BrowserWindow
 let overlay: BrowserWindow
@@ -363,6 +366,7 @@ function taskReply(
 
 async function runTask(text: string) {
   if (!config || !state.computerAvailable || !begin(text)) return
+  const log = createTaskLog(taskLogFolder())
   const { language } = config
   const { computer } = messages[language]
   const request = new AbortController()
@@ -407,19 +411,27 @@ async function runTask(text: string) {
   let animate: number[] = []
   let evidence: Mark[] = []
   let overflow: Mark[] = []
+  taskLogs.add(log)
   try {
     const stop = () => { if (pending === request) cancelRequest() }
-    if (!globalShortcut.register('Escape', stop)) throw new TaskError('noStop')
+    if (!globalShortcut.register('Escape', stop)) {
+      log.write('start', { mode: config.approvalMode })
+      throw new TaskError('noStop')
+    }
     const timeout = setTimeout(() => {
-      if (pending === request) cancelRequest(computer.limit)
+      if (pending === request) {
+        log.write('end', { result: 'cancelled', reason: 'timeout', code: 'limit' })
+        cancelRequest(computer.limit)
+      }
     }, 240_000)
     signal.addEventListener('abort', () => {
+      log.write('end', { result: 'cancelled', code: 'cancelled' })
       clearTimeout(timeout)
       globalShortcut.unregister('Escape')
     }, { once: true })
 
     const result = await runComputerTask({
-      config, goal: text.trim(), display: target, marks, signal, transport,
+      config, goal: text.trim(), display: target, marks, signal, transport, trace: log.write,
       hide: hideControls, present,
       confirm: async (status, point) => {
         await taskReply(request, status, next => present(next, point))
@@ -457,15 +469,18 @@ async function runTask(text: string) {
     state.message = result.summary
   } catch (error) {
     if (signal.aborted) return
+    // Also cover failures during setup, before the runner takes over.
+    log.write('end', { result: 'failed', code: error instanceof TaskError ? error.code : 'unknown' })
     state.accessibility = mac && error instanceof TaskError && error.code === 'access'
     state.permission = error instanceof PermissionError
     if (error instanceof TaskError) {
-      const prefix = error.action ? computer.blockedAction
+      const prefix = error.action ? (error.code === 'failed' ? computer.attemptedAction : computer.blockedAction)
         .replace('{step}', String(error.action.number)).replace('{action}', computer.actions[error.action.kind]) : ''
       state.message = prefix + (!mac && error.code === 'unavailable' ? computer.windowsUnavailable : computer[error.code])
     } else state.message = error instanceof AppError && error.key === 'invalidResult' ? computer.invalid
       : error instanceof AppError ? errorMessage(error, language, 'annotation') : computer.failed
   } finally {
+    void log.flush().finally(() => taskLogs.delete(log))
     if (pending === request) {
       request.abort()
       pending = undefined
@@ -563,7 +578,12 @@ function updateMenus(language: Preferences['language']) {
   const actions = [
     { label: t.currentScreen + '   ' + state.shortcut, click: () => open() },
     { label: t.clearMarks + '   ' + state.clearShortcut, click: clear },
-    { label: t.modelStyle + '…', click: () => open('settings') }
+    { label: t.modelStyle + '…', click: () => open('settings') },
+    { label: t.taskLogs, click: () => {
+      const folder = taskLogFolder()
+      void ensureTaskLogFolder(folder).then(() => shell.openPath(folder))
+        .catch(() => console.warn('[Maliang] Could not open the task log folder.'))
+    } }
   ]
   trayMenu = Menu.buildFromTemplate([
     ...actions, { type: 'separator' },
@@ -586,6 +606,7 @@ function updateMenus(language: Preferences['language']) {
 }
 
 async function start() {
+  void ensureTaskLogFolder(taskLogFolder()).catch(() => console.warn('[Maliang] Task log directory unavailable.'))
   state.config.language = systemLanguage()
   try {
     config = await load()
@@ -631,7 +652,16 @@ async function start() {
 
 if (!app.requestSingleInstanceLock()) app.quit()
 else {
-  app.on('before-quit', () => { quitting = true; cancel() })
+  app.on('before-quit', event => {
+    if (quitting) return
+    quitting = true
+    cancel()
+    if (taskLogs.size) {
+      event.preventDefault()
+      const flushed = Promise.all([...taskLogs].map(log => log.flush()))
+      void Promise.race([flushed, delay(500)]).then(() => app.quit())
+    }
+  })
   app.on('will-quit', () => globalShortcut.unregisterAll())
   app.on('second-instance', () => open())
   app.on('activate', () => { if (!panel?.isVisible()) open() })

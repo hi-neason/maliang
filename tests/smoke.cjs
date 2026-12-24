@@ -1,7 +1,7 @@
 // Run with Electron. Only render our own windows and a synthetic screen.
 // No real provider, keychain access, desktop capture, or saved user settings.
-const { app, BrowserWindow, desktopCapturer, nativeImage, safeStorage, systemPreferences, screen, Tray } = require('electron')
-const { mkdtempSync, readFileSync, writeFileSync } = require('node:fs')
+const { app, BrowserWindow, desktopCapturer, globalShortcut, nativeImage, safeStorage, systemPreferences, screen, Tray } = require('electron')
+const { mkdtempSync, readdirSync, readFileSync, writeFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { tmpdir } = require('node:os')
 const { setTimeout: wait } = require('node:timers/promises')
@@ -232,6 +232,30 @@ async function test() {
   await wait(300)
   assert(!layer.isVisible())
   assert.equal(captures, 3)
+  if (await run('!!document.querySelector(".prompt button.annotate")')) {
+    // Force a setup error before any native driver or model can be used.
+    const register = globalShortcut.register
+    globalShortcut.register = (key, callback) => key === 'Escape' ? false : register.call(globalShortcut, key, callback)
+    try {
+      const folder = join(path, 'logs', 'computer-use')
+      await run("window.maliang.runTask('private-test-goal')")
+      await until(() => {
+        const file = readdirSync(folder).find(name => name.endsWith('.jsonl'))
+        if (!file) return false
+        const raw = readFileSync(join(folder, file), 'utf8')
+        assert.doesNotMatch(raw, /private-test-goal|test-token/)
+        if (!raw.includes('"noStop"')) return false
+        const rows = raw.trim().split('\n').map(line => JSON.parse(line))
+        assert.deepEqual(rows.map(row => row.event), ['start', 'end'])
+        assert.equal(rows[1].code, 'noStop')
+        return true
+      }, 'missing task log')
+      console.log('PASS private local task log')
+    } finally {
+      globalShortcut.register = register
+    }
+    assert.equal(captures, 3)
+  }
   if (process.platform === 'darwin') {
     permission = 'denied'
     await fill('.prompt input', 'Check permissions')

@@ -143,42 +143,49 @@ static napi_value stopObserving(napi_env env, napi_callback_info info) {
   return boolean(env, true);
 }
 
-// CGWindowList is ordered front to back in the same global point space as AX.
-// An unsupported surface covering the point is a stop, never a reason to click through.
-static MLTarget *topWindow(CGPoint point) {
-  NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
-      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
-  for (NSDictionary *entry in windows) {
-    NSDictionary *bounds = entry[(__bridge NSString *)kCGWindowBounds];
-    CGRect frame;
-    if (!bounds || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &frame)) return nil;
-    if (!CGRectContainsPoint(frame, point)) continue;
-    NSNumber *alpha = entry[(__bridge NSString *)kCGWindowAlpha];
-    if (!alpha) return nil;
-    if (alpha.doubleValue == 0) continue;
-    pid_t pid = [entry[(__bridge NSString *)kCGWindowOwnerPID] intValue];
-    CGWindowID number = [entry[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
-    if (pid <= 0 || !number) return nil;
-    if (pid == getpid()) {
-      if ([NSApp windowWithWindowNumber:number].ignoresMouseEvents) continue;
-      return nil;
-    }
-    NSNumber *layer = entry[(__bridge NSString *)kCGWindowLayer];
-    if (!layer || layer.intValue != kCGNormalWindowLevel || frame.size.width < 32 || frame.size.height < 32 ||
-        [entry[(__bridge NSString *)kCGWindowSharingState] intValue] == kCGWindowSharingNone) return nil;
-    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-    if (!app || app.terminated || app.hidden || app.activationPolicy != NSApplicationActivationPolicyRegular ||
-        !app.localizedName.length || !app.bundleIdentifier.length) return nil;
-    MLTarget *target = [MLTarget new];
-    target.pid = pid;
-    target.app = app.localizedName;
-    target.window = [NSString stringWithFormat:@"cg/%d/%u/%@", pid, number, NSStringFromRect(frame)];
-    target.role = @"WindowPoint";
-    target.name = @"";
-    target.point = point;
-    return target;
-  }
-  return nil;
+// A window rectangle can cover a point without accepting mouse events.
+// Ask AppKit for the actual mouse-down recipient, then validate only that
+// window in Quartz. Never walk down the stack looking for a usable target.
+static MLTarget *topWindow(CGPoint point, NSString **failure = nullptr) {
+  auto reject = [&](NSString *reason) -> MLTarget * {
+    if (failure) *failure = reason;
+    return nil;
+  };
+  NSScreen *primary = NSScreen.screens.firstObject;
+  if (!primary) return reject(@"noWindow");
+  // AX and Quartz use the top left of the primary display. AppKit uses
+  // the bottom left of that same display, including on negative-origin screens.
+  NSPoint location = NSMakePoint(point.x, NSMaxY(primary.frame) - point.y);
+  NSInteger number = [NSWindow windowNumberAtPoint:location belowWindowWithWindowNumber:0];
+  if (number <= 0 || number > UINT32_MAX) return reject(@"noWindow");
+  NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)number));
+  NSDictionary *entry = windows.firstObject;
+  CGRect frame;
+  NSDictionary *bounds = entry[(__bridge NSString *)kCGWindowBounds];
+  if ([entry[(__bridge NSString *)kCGWindowNumber] integerValue] != number ||
+      ![entry[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] || !bounds ||
+      !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &frame) ||
+      !CGRectContainsPoint(frame, point)) return reject(@"windowChanged");
+  pid_t pid = [entry[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+  if (pid == getpid()) return reject(@"ownWindow");
+  NSNumber *layer = entry[(__bridge NSString *)kCGWindowLayer];
+  if (!layer || layer.intValue != kCGNormalWindowLevel) return reject(@"windowLevel");
+  if (frame.size.width < 32 || frame.size.height < 32 ||
+      [entry[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) return reject(@"windowBounds");
+  if ([entry[(__bridge NSString *)kCGWindowSharingState] intValue] == kCGWindowSharingNone)
+    return reject(@"protectedWindow");
+  NSRunningApplication *app = pid > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:pid] : nil;
+  if (!app || app.terminated || app.hidden || app.activationPolicy != NSApplicationActivationPolicyRegular ||
+      !app.localizedName.length || !app.bundleIdentifier.length) return reject(@"windowOwner");
+  if ([NSWindow windowNumberAtPoint:location belowWindowWithWindowNumber:0] != number) return reject(@"windowChanged");
+  MLTarget *target = [MLTarget new];
+  target.pid = pid;
+  target.app = app.localizedName;
+  target.window = [NSString stringWithFormat:@"cg/%d/%ld/%@", pid, (long)number, NSStringFromRect(frame)];
+  target.role = @"WindowPoint";
+  target.name = @"";
+  target.point = point;
+  return target;
 }
 
 static napi_value windowAt(napi_env env, napi_callback_info info) {
@@ -731,18 +738,24 @@ static bool postPair(pid_t pid, CGEventRef down, CGEventRef up) {
 // Unlike AXPress, injecting a mouse click asynchronously increments the
 // HID counter. Let the runner account for exactly that one mouse-down.
 static bool injectedClick;
+static NSString *clickBlock;
+static napi_value clickBlockReason(napi_env env, napi_callback_info) { return string(env, clickBlock); }
 static napi_value postedClick(napi_env env, napi_callback_info) { return boolean(env, injectedClick); }
 
-static bool mouseClick(MLTarget *target) {
+static napi_value mouseClick(napi_env env, MLTarget *target) {
   // PID-targeted mouse events bypass normal window-server hit testing.
   // For real pointer events recheck the top window immediately before posting.
   CGEventRef move = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, target.point, kCGMouseButtonLeft);
   CGEventRef down = CGEventCreateMouseEvent(nullptr, kCGEventLeftMouseDown, target.point, kCGMouseButtonLeft);
   CGEventRef up = CGEventCreateMouseEvent(nullptr, kCGEventLeftMouseUp, target.point, kCGMouseButtonLeft);
-  bool dispatch = move && down && up && topWindow(target.point).pid == target.pid &&
-                  !CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft) &&
-                  !CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonRight) &&
-                  ready(target.pid);
+  NSString *reason = nil;
+  MLTarget *recipient = topWindow(target.point, &reason);
+  bool obscured = !recipient || recipient.pid != target.pid;
+  if (obscured) clickBlock = reason ?: @"otherApp";
+  bool interrupted = !ready(target.pid) ||
+      CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft) ||
+      CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonRight);
+  bool dispatch = move && down && up && !obscured && !interrupted;
   if (dispatch) {
     injectedClick = true;
     CGEventRef prior = CGEventCreate(nullptr);
@@ -772,7 +785,9 @@ static bool mouseClick(MLTarget *target) {
   if (move) CFRelease(move);
   if (down) CFRelease(down);
   if (up) CFRelease(up);
-  return dispatch;
+  if (interrupted) return string(env, @"interrupted");
+  if (obscured) return string(env, @"obscured");
+  return boolean(env, dispatch);
 }
 
 static napi_value click(napi_env env, MLTarget *target, bool focusEditor) {
@@ -782,7 +797,7 @@ static napi_value click(napi_env env, MLTarget *target, bool focusEditor) {
     Boolean writable = false;
     AXUIElementRef element = ax(target.element);
     if (AXUIElementIsAttributeSettable(element, kAXFocusedAttribute, &writable) == kAXErrorSuccess && writable) {
-      if (!ready(target.pid)) return boolean(env, false);
+      if (!ready(target.pid)) return string(env, @"interrupted");
       AXError result = AXUIElementSetAttributeValue(element, kAXFocusedAttribute, kCFBooleanTrue);
       // An unknown outcome must not result in another click.
       return result == kAXErrorSuccess ? boolean(env, true) : string(env, @"unverified");
@@ -790,7 +805,7 @@ static napi_value click(napi_env env, MLTarget *target, bool focusEditor) {
   }
   // Press on a row may invoke its default action instead of selecting it.
   if ([target.role isEqual:@"AXRow"] || [target.role isEqual:@"AXStaticText"] ||
-      field(target.role)) return boolean(env, mouseClick(target));
+      field(target.role)) return mouseClick(env, target);
   CFArrayRef actions = nullptr;
   AXError status = AXUIElementCopyActionNames(ax(target.element), &actions);
   NSArray *names = CFBridgingRelease(actions);
@@ -798,13 +813,16 @@ static napi_value click(napi_env env, MLTarget *target, bool focusEditor) {
     // AXPress can complete in the app before the reply reaches the caller.
     // Give the action longer than a lookup, then observe instead of replaying.
     AXUIElementSetMessagingTimeout(ax(target.element), .45f);
-    if (!ready(target.pid)) return boolean(env, false);
+    if (!ready(target.pid)) return string(env, @"interrupted");
     AXError pressed = AXUIElementPerformAction(ax(target.element), kAXPressAction);
     return pressed == kAXErrorSuccess ? boolean(env, true) : string(env, @"unverified");
   }
+  // Querying supported actions sends no input. A timed-out or stale lookup
+  // can be planned again, unlike a timeout after AXPress itself.
+  if (status == kAXErrorCannotComplete || status == kAXErrorInvalidUIElement) return string(env, @"changed");
   if (status != kAXErrorSuccess && status != kAXErrorNotImplemented &&
-      status != kAXErrorActionUnsupported) return boolean(env, false);
-  return boolean(env, mouseClick(target));
+      status != kAXErrorActionUnsupported && status != kAXErrorNoValue) return boolean(env, false);
+  return mouseClick(env, target);
 }
 
 static bool scroll(MLTarget *target, NSString *value) {
@@ -836,28 +854,33 @@ static bool keyboard(MLTarget *target, CGKeyCode key, const UniChar *text = null
   return postPair(target.pid, down, up);
 }
 
-static bool typeText(MLTarget *target, NSString *value) {
+static napi_value typeText(napi_env env, MLTarget *target, NSString *value) {
   // Direct AXValue assignment and keyboard input are distinct capabilities.
   // A browser may support ordinary typing while refusing setValue via AX.
   if (!field(target.role) || !value.length ||
       [value rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound ||
-      [value rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound ||
-      [readAttribute(target.element, CFSTR("AXEditable")) isEqual:@NO]) return false;
+      [value rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound) return boolean(env, false);
+  if ([readAttribute(target.element, CFSTR("AXEditable")) isEqual:@NO]) return string(env, @"readOnlyField");
   // Send literal text, leaving the user's clipboard untouched.
   for (NSUInteger offset = 0; offset < value.length;) {
     UniChar buffer[20];
     NSUInteger size = MIN(20u, value.length - offset);
     [value getCharacters:buffer range:NSMakeRange(offset, size)];
     if (CFStringIsSurrogateHighCharacter(buffer[size - 1])) --size;
-    if (!size || !keyboard(target, 0, buffer, size)) return false;
+    if (!size || !keyboard(target, 0, buffer, size)) {
+      // Earlier chunks may already be present. Never type them a second time.
+      if (offset) return string(env, @"unverified");
+      return string(env, ready(target.pid) ? @"changed" : @"interrupted");
+    }
     offset += size;
   }
-  return true;
+  return boolean(env, true);
 }
 
 static napi_value perform(napi_env env, napi_callback_info info) {
   @autoreleasepool {
     injectedClick = false;
+    clickBlock = nil;
     MLTarget *old = pending;
     pending = nil;
     napi_value args[5];
@@ -866,12 +889,13 @@ static napi_value perform(napi_env env, napi_callback_info info) {
     CGPoint point;
     if (!old || old.secure || napi_get_cb_info(env, info, &count, args, nullptr, nullptr) != napi_ok ||
         (count != 4 && (count != 5 || napi_get_value_bool(env, args[4], &focusEditor) != napi_ok)) ||
-        !coordinates(env, args + 1, point) || !CGPointEqualToPoint(point, old.point) ||
-        !AXIsProcessTrusted() || !CGPreflightPostEventAccess()) return boolean(env, false);
+        !coordinates(env, args + 1, point) || !CGPointEqualToPoint(point, old.point)) return boolean(env, false);
+    if (!AXIsProcessTrusted() || !CGPreflightPostEventAccess()) return string(env, @"access");
     NSString *kind = argument(env, args[0]);
     NSString *value = argument(env, args[3]);
     MLTarget *live = hitTest(point, [kind isEqual:@"type"] || [kind isEqual:@"key"]);
-    if (!kind || !value || live.secure) return boolean(env, false);
+    if (!kind || !value) return boolean(env, false);
+    if (live.secure) return string(env, @"secureField");
     // Only pre-dispatch mismatches are retryable. Once an event might have
     // been delivered the caller must not replay it on an uncertain result.
     if (!live || live.pid != old.pid || live.focused != old.focused ||
@@ -879,14 +903,14 @@ static napi_value perform(napi_env env, napi_callback_info info) {
         ![live.name isEqual:old.name]) return string(env, @"changed");
     if (old.partialAX || live.partialAX) {
       if (![old.partialAX isEqual:live.partialAX]) return string(env, @"changed");
-      if ([kind isEqual:@"click"]) return boolean(env, !value.length && mouseClick(live));
+      if ([kind isEqual:@"click"] && !value.length) return mouseClick(env, live);
       return boolean(env, [kind isEqual:@"scroll"] && scroll(live, value));
     }
     if (!sameElement(live.element, old.element)) return string(env, @"changed");
     if ([kind isEqual:@"click"]) return !value.length ? click(env, live, focusEditor) : boolean(env, false);
     if ([kind isEqual:@"scroll"]) return boolean(env, scroll(live, value));
     if (!live.focused) return boolean(env, false);
-    if ([kind isEqual:@"type"]) return boolean(env, typeText(live, value));
+    if ([kind isEqual:@"type"]) return typeText(env, live, value);
     if ([kind isEqual:@"key"]) {
       NSNumber *key = @{@"enter":@36, @"tab":@48, @"down":@125, @"up":@126}[value];
       return boolean(env, key && keyboard(live, key.unsignedShortValue));
@@ -1053,6 +1077,7 @@ NAPI_MODULE_INIT() {
       {"frontPath", nullptr, frontPath, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"frontBounds", nullptr, frontBounds, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"applications", nullptr, applications, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"clickBlockReason", nullptr, clickBlockReason, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"postedClick", nullptr, postedClick, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"inputCount", nullptr, inputCount, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"isBrowser", nullptr, isBrowser, nullptr, nullptr, nullptr, napi_default, nullptr},
